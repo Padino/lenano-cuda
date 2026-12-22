@@ -3,18 +3,21 @@
     Lenano CUDA — One-command automated installer for Windows 10/11 (NVIDIA CUDA).
 
 .DESCRIPTION
-    Prepares everything automatically with zero UAC required for CUDA:
-      1. Detects GPU compute capability (SM 89 Ada / SM 86 Ampere / SM 120 Blackwell)
-      2. Detects Visual Studio / MSVC + CMake + Ninja + Git
-      3. Detects CUDA Toolkit or installs NVIDIA's official portable CUDA 12.8.1 (SHA-256 verified, no UAC)
-      4. Clones pinned llama.cpp (20dfac5) and applies the Lenano-CUDA engine patch
-      5. Compiles lenano-cuda-server.exe and native Windows Tray app lenano-tray.exe
-      6. Copies CUDA runtime DLLs alongside binaries for portable execution
-      7. Downloads Mistral 5 Nano abliterated model (default: Xylolabs IQ3_XXS 3.41 bpw) with automatic resume
-      8. Creates Desktop & Start Menu shortcuts and optionally launches Lenano CUDA Tray
+    Works on a completely fresh Windows 10/11 PC (even without Visual Studio, CUDA Toolkit,
+    Git, CMake, Ninja, Python, or .NET installed — zero UAC required!):
+      1. If invoked directly via `irm https://raw.githubusercontent.com/Padino/lenano-cuda/main/install.ps1 | iex`,
+         downloads and extracts the repository into `$InstallDir` (default: `$env:USERPROFILE\lenano-cuda`).
+      2. Auto-detects GPU compute capability (SM 89 Ada / SM 86 Ampere / SM 120 Blackwell).
+      3. Runs `scripts\bootstrap-toolchain.ps1` to auto-provision any missing tools:
+         portable Git, CMake, Ninja, MSVC 14.42 + Windows 11 SDK, and NVIDIA CUDA Toolkit 12.8.1.
+      4. Clones pinned llama.cpp (20dfac5) and applies the Lenano-CUDA engine patch.
+      5. Compiles `lenano-cuda-server.exe` and native Windows Tray app `lenano-tray.exe`.
+      6. Copies CUDA runtime DLLs alongside binaries for standalone execution.
+      7. Downloads Mistral 5 Nano abliterated model (default: Xylolabs IQ3_XXS 3.41 bpw) with resume.
+      8. Creates Desktop & Start Menu shortcuts and optionally launches Lenano CUDA Tray.
 
 .EXAMPLE
-    .\install.ps1
+    irm https://raw.githubusercontent.com/Padino/lenano-cuda/main/install.ps1 | iex
 .EXAMPLE
     .\install.ps1 -Variant iq3_xxs -LaunchTray
 .EXAMPLE
@@ -25,6 +28,7 @@ param(
     [ValidateSet("iq3_xxs", "apex_mini", "heretic_iq3")]
     [string]$Variant = "iq3_xxs",
     [string]$CudaArch = "",
+    [string]$InstallDir = "",
     [switch]$SkipModel,
     [switch]$SkipBuild,
     [switch]$SkipShortcuts,
@@ -32,15 +36,37 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Root = $PSScriptRoot
-$ToolchainDir = Join-Path $Root "toolchain"
-$PortableCuda = Join-Path $ToolchainDir "cuda"
 
 function Write-Step($msg) {
     Write-Host "`n[Lenano-CUDA] $msg" -ForegroundColor Red
 }
 
-Write-Step "Starting automated setup in $Root"
+# Support direct one-liner execution (`irm .../install.ps1 | iex`) when repo is not cloned yet
+$Root = $PSScriptRoot
+if (-not $Root -or -not (Test-Path (Join-Path $Root "CMakeLists.txt"))) {
+    $targetDir = if ($InstallDir) { $InstallDir } else { Join-Path $env:USERPROFILE "lenano-cuda" }
+    Write-Step "Bootstrapping Lenano CUDA repository into $targetDir..."
+    New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+    $zipPath = Join-Path ([IO.Path]::GetTempPath()) "lenano-cuda-main.zip"
+    & curl.exe -fL --retry 5 -o $zipPath "https://github.com/Padino/lenano-cuda/archive/refs/heads/main.zip"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to download Lenano CUDA repository archive." }
+    $tmpExt = Join-Path ([IO.Path]::GetTempPath()) ("lenano-cuda-ext-" + [guid]::NewGuid())
+    Expand-Archive -Path $zipPath -DestinationPath $tmpExt -Force
+    $inner = Get-ChildItem $tmpExt -Directory | Select-Object -First 1
+    Copy-Item -Path (Join-Path $inner.FullName "*") -Destination $targetDir -Recurse -Force
+    Remove-Item -Recurse -Force $tmpExt, $zipPath -ErrorAction SilentlyContinue
+
+    $forward = @{ Variant = $Variant }
+    if ($CudaArch) { $forward["CudaArch"] = $CudaArch }
+    if ($SkipModel) { $forward["SkipModel"] = $true }
+    if ($SkipBuild) { $forward["SkipBuild"] = $true }
+    if ($SkipShortcuts) { $forward["SkipShortcuts"] = $true }
+    if ($LaunchTray) { $forward["LaunchTray"] = $true }
+    & (Join-Path $targetDir "install.ps1") @forward
+    return
+}
+
+Write-Step "Starting full automated setup in $Root"
 
 # 1. Detect GPU & compute capability via nvidia-smi
 if (-not $CudaArch) {
@@ -58,66 +84,10 @@ if (-not $CudaArch) {
 }
 $env:LENANO_CUDA_ARCH = $CudaArch
 
-# 2. Check CUDA Toolkit; install official portable CUDA 12.8.1 (zero UAC) if absent
-function Find-CudaPath {
-    $candidates = @()
-    if ($env:CUDA_PATH) { $candidates += $env:CUDA_PATH }
-    $candidates += $PortableCuda
-    $progCuda = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
-    if (Test-Path $progCuda) {
-        $candidates += (Get-ChildItem $progCuda -Directory | Sort-Object Name -Descending | ForEach-Object { $_.FullName })
-    }
-    foreach ($c in $candidates) {
-        if ($c -and (Test-Path (Join-Path $c "bin\nvcc.exe")) -and (Test-Path (Join-Path $c "lib\x64\cublas.lib"))) {
-            return $c
-        }
-    }
-    return ""
-}
-
-$cudaPath = Find-CudaPath
-if (-not $SkipBuild -and -not $cudaPath) {
-    Write-Step "CUDA Toolkit not found — downloading official portable NVIDIA CUDA 12.8.1 (no UAC)..."
-    New-Item -ItemType Directory -Force -Path $PortableCuda | Out-Null
-    $manifestUrl = "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json"
-    $baseUrl = "https://developer.download.nvidia.com/compute/cuda/redist/"
-    $manifest = Invoke-RestMethod -Uri $manifestUrl
-    $pkgs = @("cuda_nvcc", "cuda_cudart", "libcublas", "cuda_cccl", "cuda_nvrtc", "cuda_crt")
-    $tmpDir = Join-Path $ToolchainDir "tmp-cuda"
-    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-
-    foreach ($pkg in $pkgs) {
-        $entry = $manifest.$pkg."windows-x86_64"
-        if (-not $entry) { continue }
-        $rel = $entry.relative_path
-        $sha = $entry.sha256.ToLower()
-        $zipName = Split-Path -Leaf $rel
-        $zipPath = Join-Path $tmpDir $zipName
-        Write-Host "  Fetching $pkg ($zipName)..."
-        $curlArgs = @("-fL", "-C", "-", "--retry", "5", "-o", $zipPath, ($baseUrl + $rel))
-        & curl.exe @curlArgs
-        if ($LASTEXITCODE -ne 0) { throw "Failed downloading $pkg" }
-
-        $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-        if ($actualSha -ne $sha) { throw "SHA-256 mismatch for $zipName (got $actualSha, expected $sha)" }
-
-        $extractTmp = Join-Path $tmpDir "ext-$pkg"
-        if (Test-Path $extractTmp) { Remove-Item -Recurse -Force $extractTmp }
-        Expand-Archive -Path $zipPath -DestinationPath $extractTmp -Force
-        $inner = Get-ChildItem $extractTmp -Directory | Select-Object -First 1
-        if ($inner) {
-            Copy-Item -Path (Join-Path $inner.FullName "*") -Destination $PortableCuda -Recurse -Force
-        }
-        Remove-Item -Recurse -Force $extractTmp
-        Remove-Item -Force $zipPath
-    }
-    Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
-    $cudaPath = $PortableCuda
-    Write-Host "  Portable CUDA 12.8.1 ready at $cudaPath"
-}
-
-if ($cudaPath) {
-    $env:CUDA_PATH = $cudaPath
+# 2. Auto-bootstrap ALL missing build tools (Git, CMake, Ninja, MSVC 14.42 + WinSDK, CUDA 12.8.1 — zero UAC!)
+if (-not $SkipBuild) {
+    Write-Step "Checking & downloading required build tools (Git, CMake, Ninja, MSVC, Windows SDK, CUDA)..."
+    & (Join-Path $Root "scripts\bootstrap-toolchain.ps1") -Root $Root
 }
 
 # 3. Compile lenano-cuda-server.exe and lenano-tray.exe

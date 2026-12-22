@@ -12,7 +12,8 @@ Target hardware profiles:
 
 | Path | Role |
 |---|---|
-| `install.ps1` / `install.sh` | One-command unattended setup (GPU detect, portable CUDA 12.8.1 without UAC, llama.cpp clone+patch, build, model download, tray shortcuts) |
+| `install.ps1` / `install.sh` | One-command zero-prerequisite setup (supports `irm .../install.ps1 \| iex`; auto-downloads portable Git, CMake, Ninja, MSVC 14.42 + Windows 11 SDK, CUDA 12.8.1 without UAC, builds binaries, fetches model, installs tray shortcuts) |
+| `scripts/bootstrap-toolchain.ps1` | Standalone zero-UAC portable Windows toolchain bootstrapper (MinGit, CMake, Ninja, official Microsoft MSVC 14.42 + Win11 SDK, official NVIDIA CUDA 12.8.1) |
 | `CMakeLists.txt` | Builds `lenano-cuda-server` (Windows + Linux) and native Win32 `lenano-tray.exe` (Windows, zero .NET dependencies) |
 | `apps/lenano-cuda-server.cpp` | Auto-probing CUDA launcher: detects VRAM & free RAM, computes optimal `--moe-cache-mib` + WDDM-safe `--pin-ram-mib` + `--moe-cache-cpu-share`, handles live `/v1/context` self-restart |
 | `src/cuda/gpu_governor_cuda.cpp` | Dynamic `nvml.dll` / `libnvidia-ml.so.1` telemetry (GPU %, VRAM, Temp °C, Power W, **NVDEC video decoder %**, Win32 RAM/Pagefile Δ) + 20 Hz pacing governor (`auto`/`strict`/`off`) |
@@ -34,8 +35,8 @@ Target hardware profiles:
    On 32 GB RAM machines, CPU weight repacking duplicates large expert tensors in RAM and triggers severe Windows pagefile thrashing. `lenano-cuda-server.cpp` enforces `--no-repack` automatically.
 3. **Windows WDDM Pinned Memory Cap:**
    Windows WDDM restricts `cudaHostRegister` pinned memory to ~50% of physical RAM (`~15–16 GiB` on a 32 GB PC). Exceeding it fails pinning or destabilizes WDDM. Keep `pin_ram_bytes <= 0.46 * total_ram` on Windows (`<= 0.68 * total_ram` on Linux).
-4. **MSVC + CUDA 12.8 Compatibility:**
-   CUDA 12.8.1's `nvcc` frontend crashes on Visual Studio 2026 MSVC `14.51` even with `-allow-unsupported-compiler`. If MSVC `>= 14.50` is installed, `scripts/build-windows.ps1` automatically looks for side-by-side `toolchain/msvc-14.42` (or VS 2022 `14.4x` toolset). Always pass `-allow-unsupported-compiler` to `nvcc` on Windows.
+4. **Zero-Prerequisite Portable Toolchain (`scripts/bootstrap-toolchain.ps1`):**
+   Visual Studio is **not required**. On a bare Windows machine (or when VS 2026 MSVC `14.51` is installed, which crashes CUDA 12.8's `nvcc` frontend), `scripts/bootstrap-toolchain.ps1` automatically downloads official portable **MinGit**, **CMake**, **Ninja**, **MSVC 14.42 + Windows 11 SDK** (from `https://aka.ms/vs/17/release/channel`, unpacked via `msiexec /a` with zero UAC), and **NVIDIA CUDA Toolkit 12.8.1** (SHA-256 verified) into `toolchain/`. Always pass `-allow-unsupported-compiler` to `nvcc` on Windows.
 5. **Recommended Model Quants (Avoid `< 3.2 bpw` GGUF!):**
    - **Best quality/speed (`3.41 bpw`, `40.60 GB`, `KLD 0.096`, `Top-1 87.75%`):** `Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF` → `IQ3_XXS`
    - **Slightly smaller (`3.32 bpw`, `39.51 GB`, `KLD 0.133`):** `mudler/NemoChonk-Nano-95B-A7B-Uncensored-APEX-GGUF` → `APEX-I-Mini`

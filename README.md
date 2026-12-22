@@ -19,20 +19,23 @@ Forked from [Lenano](https://github.com/Padino/Lenano) and engineered specifical
 
 ---
 
-## Quick Start (Windows)
+## Quick Start (Windows — Zero Prerequisites!)
+
+Works on a completely fresh Windows 10/11 PC with **only an NVIDIA display driver installed** (no Visual Studio, no CUDA Toolkit, no Git, no CMake, no Ninja, no .NET, and **no UAC admin prompts** required):
 
 ```powershell
-# 1. Build lenano-cuda-server.exe and lenano-tray.exe (auto-detects VS MSVC + CUDA Toolkit)
-.\scripts\build-windows.ps1
+# One-liner from PowerShell (auto-downloads repo, MSVC 14.42 + Win11 SDK, CUDA 12.8.1,
+# Git, CMake, Ninja, compiles lenano-cuda-server + lenano-tray, downloads Mistral 5 Nano IQ3_XXS)
+irm https://raw.githubusercontent.com/Padino/lenano-cuda/main/install.ps1 | iex
+```
 
-# 2. Download recommended abliterated 3.41 bpw quant (Xylolabs IQ3_XXS, 40.6 GB, KLD 0.096)
-.\scripts\download-model.ps1 -Variant iq3_xxs
+Or if you already cloned the repository:
 
-# 3. Launch the Windows System Tray app (or install Desktop/Start Menu shortcuts)
-.\scripts\install-tray-shortcut.ps1
-.\build\bin\lenano-tray.exe
+```powershell
+# Full automatic setup (downloads any missing build tools + builds + fetches model + tray shortcuts)
+.\install.ps1 -Variant iq3_xxs -LaunchTray
 
-# Or start the server directly from CLI:
+# Start manually from CLI:
 .\scripts\start.ps1
 # Monitor UI: http://127.0.0.1:8080/monitor
 # Chat UI:    http://127.0.0.1:8080/

@@ -1,38 +1,72 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Upstream = Join-Path $Root "third_party\llama.cpp"
 $Patch = Join-Path $Root "patches\llama\0001-lenano-cuda-engine.patch"
 $BuildDir = Join-Path $Root "build"
+$Toolchain = Join-Path $Root "toolchain"
 $PinCommit = "20dfac56581d693f902426bcc1bdf1e38a7283ac"
 
-# Locate Visual Studio, CMake, Ninja, Git, and CUDA
+# Locate Visual Studio (optional — portable toolchain\msvc works completely without Visual Studio!)
 $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
 $vsPath = ""
-if (Test-Path $vswhere) {
-    $vsPath = & $vswhere -all -prerelease -latest -products * -property installationPath | Select-Object -First 1
+if (Test-Path -LiteralPath $vswhere) {
+    $vsPaths = & $vswhere -all -prerelease -products * -property installationPath
+    foreach ($p in $vsPaths) {
+        if (-not $p) { continue }
+        $vcRoot = Join-Path $p "VC\Tools\MSVC"
+        if (Test-Path -LiteralPath $vcRoot) {
+            $compat = Get-ChildItem $vcRoot -Directory | Where-Object { $_.Name -match '^14\.(3\d|4\d)\.' } | Select-Object -First 1
+            if ($compat -and (Test-Path (Join-Path $p "VC\Auxiliary\Build\vcvars64.bat"))) {
+                $vsPath = $p
+                break
+            }
+        }
+    }
+    if (-not $vsPath) {
+        $vsPath = ($vsPaths | Select-Object -First 1)
+    }
 }
-if (-not $vsPath) { throw "Visual Studio / MSVC not found." }
 
-$vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
-$portableMsvc = Join-Path $Root "toolchain\msvc-14.42"
-if (Test-Path -LiteralPath $portableMsvc) {
-    $vcvars = Join-Path $portableMsvc "VC\Auxiliary\Build\vcvars64.bat"
+# Prefer portable MSVC (toolchain\msvc or toolchain\msvc-14.42), else compatible system Visual Studio
+$vcvars = ""
+foreach ($cand in @(
+    (Join-Path $Toolchain "msvc\VC\Auxiliary\Build\vcvars64.bat"),
+    (Join-Path $Toolchain "msvc-14.42\VC\Auxiliary\Build\vcvars64.bat"),
+    $(if ($vsPath) { Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat" } else { "" })
+)) {
+    if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
+        $vcvars = $cand
+        break
+    }
 }
-if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
-    throw "MSVC environment script not found: $vcvars"
+if (-not $vcvars) {
+    throw "MSVC environment script not found. Run .\scripts\bootstrap-toolchain.ps1 or .\install.ps1 first."
 }
-$vsCmake = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-$vsNinja = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
-$vsGit   = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe"
 
-$git = if (Test-Path $vsGit) { $vsGit } elseif (Get-Command git -ErrorAction SilentlyContinue) { (Get-Command git).Source } else { throw "git.exe not found" }
-$cmake = if (Test-Path $vsCmake) { $vsCmake } elseif (Get-Command cmake -ErrorAction SilentlyContinue) { (Get-Command cmake).Source } else { throw "cmake.exe not found" }
-$ninja = if (Test-Path $vsNinja) { $vsNinja } elseif (Get-Command ninja -ErrorAction SilentlyContinue) { (Get-Command ninja).Source } else { "" }
+function Find-Tool([string]$CmdName, [string[]]$ExtraPaths) {
+    foreach ($p in $ExtraPaths) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return $p }
+    }
+    $c = Get-Command $CmdName -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    return ""
+}
 
-# Locate CUDA Toolkit (check portable F:\lenano-cuda\toolchain\cuda, env CUDA_PATH, and Program Files)
+$vsCmake = if ($vsPath) { Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" } else { "" }
+$vsNinja = if ($vsPath) { Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe" } else { "" }
+$vsGit   = if ($vsPath) { Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe" } else { "" }
+
+$git   = Find-Tool "git.exe"   @((Join-Path $Toolchain "git\cmd\git.exe"), $vsGit)
+$cmake = Find-Tool "cmake.exe" @((Join-Path $Toolchain "cmake\bin\cmake.exe"), $vsCmake)
+$ninja = Find-Tool "ninja.exe" @((Join-Path $Toolchain "ninja\ninja.exe"), $vsNinja)
+
+if (-not $git)   { throw "git.exe not found. Run .\scripts\bootstrap-toolchain.ps1 first." }
+if (-not $cmake) { throw "cmake.exe not found. Run .\scripts\bootstrap-toolchain.ps1 first." }
+
+# Locate CUDA Toolkit (portable toolchain\cuda, env CUDA_PATH, or Program Files)
 $cudaPath = $env:CUDA_PATH
-$portableCuda = Join-Path $Root "toolchain\cuda"
+$portableCuda = Join-Path $Toolchain "cuda"
 if ((-not $cudaPath -or -not (Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) -and (Test-Path (Join-Path $portableCuda "bin\nvcc.exe"))) {
     $cudaPath = $portableCuda
 }
@@ -44,7 +78,7 @@ if (-not $cudaPath -or -not (Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) {
     }
 }
 if (-not $cudaPath -or -not (Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) {
-    throw "CUDA Toolkit (nvcc.exe) not found. Install CUDA Toolkit first."
+    throw "CUDA Toolkit (nvcc.exe) not found. Run .\scripts\bootstrap-toolchain.ps1 first."
 }
 $nvcc = Join-Path $cudaPath "bin\nvcc.exe"
 
@@ -52,6 +86,7 @@ Write-Host "[Lenano-CUDA] Root:  $Root"
 Write-Host "[Lenano-CUDA] MSVC:  $vcvars"
 Write-Host "[Lenano-CUDA] CUDA:  $cudaPath"
 Write-Host "[Lenano-CUDA] CMake: $cmake"
+Write-Host "[Lenano-CUDA] Git:   $git"
 
 # 1. Clone pinned llama.cpp if missing
 if (-not (Test-Path (Join-Path $Upstream ".git"))) {
