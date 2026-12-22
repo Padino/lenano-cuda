@@ -142,11 +142,52 @@ $cmd = @"
 call "$vcvars"
 if errorlevel 1 exit /b %errorlevel%
 set "VSLANG=1033"
+set "Platform=x64"
+set "VSCMD_ARG_TGT_ARCH=x64"
+set "VSCMD_ARG_HOST_ARCH=x64"
 set "CUDA_PATH=$cudaPath"
 set "PATH=$cudaPath\bin;%PATH%"
+where cl.exe
 where rc.exe
 where mt.exe
 "$nvcc" --version
+echo [Lenano-Diag] Testing cl.exe compile+run (AVX2)...
+set "DIAGDIR=%TEMP%\lenano-diag"
+if not exist "%DIAGDIR%" mkdir "%DIAGDIR%"
+(
+  echo #include ^<immintrin.h^>
+  echo #include ^<stdio.h^>
+  echo int main^(^) { __m256i a = _mm256_setzero_si256^(^); printf^("AVX2_OK %%d\n", _mm256_extract_epi32^(a,0^)^); return 0; }
+) > "%DIAGDIR%\t_avx.c"
+cl.exe /nologo /O2 /arch:AVX2 "%DIAGDIR%\t_avx.c" /Fe:"%DIAGDIR%\t_avx.exe" /Fo:"%DIAGDIR%\t_avx.obj"
+echo [Lenano-Diag] cl exit=%errorlevel%
+if exist "%DIAGDIR%\t_avx.exe" (
+  "%DIAGDIR%\t_avx.exe"
+  echo [Lenano-Diag] t_avx run exit=%errorlevel%
+)
+echo [Lenano-Diag] Testing nvcc -v --keep...
+(
+  echo __global__ void k^(^) {}
+  echo int main^(^) { return 0; }
+) > "%DIAGDIR%\t_cu.cu"
+"$nvcc" -v -allow-unsupported-compiler --keep --keep-dir "%DIAGDIR%" -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj"
+if errorlevel 1 (
+  echo [Lenano-Diag] nvcc smoke failed! Listing %DIAGDIR%:
+  dir /b "%DIAGDIR%"
+  for %%F in ("%DIAGDIR%\tmpxft*2.cpp") do (
+    echo [Lenano-Diag] Contents of %%F:
+    type "%%F"
+    echo [Lenano-Diag] Direct cl.exe /EP on %%F:
+    cl.exe /EP "%%F"
+    echo [Lenano-Diag] Direct cl.exe /EP exit=%errorlevel%
+  )
+  echo [Lenano-Diag] ENV PATH=%PATH%
+  echo [Lenano-Diag] ENV INCLUDE=%INCLUDE%
+  echo [Lenano-Diag] ENV LIB=%LIB%
+  echo [Lenano-Diag] ENV CL=%CL% _CL_=%_CL_%
+  exit /b 1
+)
+echo [Lenano-Diag] nvcc smoke PASSED!
 "$cmake" -S "$Root" -B "$BuildDir" $genArgs ^
   -DCMAKE_BUILD_TYPE=Release ^
   "-DGIT_EXECUTABLE=$git" ^
