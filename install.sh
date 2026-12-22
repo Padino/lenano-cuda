@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PIN="20dfac56581d693f902426bcc1bdf1e38a7283ac"
 VARIANT="${LENANO_VARIANT:-iq3_xxs}"
-LIMIT_RATE="${LENANO_LIMIT_RATE:-}"
 CUDA_ARCH="${LENANO_CUDA_ARCH:-}"
 SKIP_MODEL="${LENANO_SKIP_MODEL:-0}"
 
@@ -49,9 +48,7 @@ if [[ "$SKIP_MODEL" != "1" ]]; then
       ;;
     *) echo "Unknown variant: $VARIANT" >&2; exit 1 ;;
   esac
-  CURL_ARGS=(-L -C - --retry 20 --retry-delay 5)
-  [[ -n "$LIMIT_RATE" ]] && CURL_ARGS+=(--limit-rate "$LIMIT_RATE")
-  curl "${CURL_ARGS[@]}" -o "$MODEL_DIR/$FILE" "$URL"
+  curl -L -C - --retry 20 --retry-delay 5 -o "$MODEL_DIR/$FILE" "$URL"
 fi
 
 echo "[Lenano-CUDA] Ready! Start with:"

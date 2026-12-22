@@ -10,13 +10,13 @@
       4. Clones pinned llama.cpp (20dfac5) and applies the Lenano-CUDA engine patch
       5. Compiles lenano-cuda-server.exe and native Windows Tray app lenano-tray.exe
       6. Copies CUDA runtime DLLs alongside binaries for portable execution
-      7. Downloads Mistral 5 Nano abliterated model (default: Xylolabs IQ3_XXS 3.41 bpw) with resume & optional rate limit
+      7. Downloads Mistral 5 Nano abliterated model (default: Xylolabs IQ3_XXS 3.41 bpw) with automatic resume
       8. Creates Desktop & Start Menu shortcuts and optionally launches Lenano CUDA Tray
 
 .EXAMPLE
     .\install.ps1
 .EXAMPLE
-    .\install.ps1 -Variant iq3_xxs -LimitRate 4500K -LaunchTray
+    .\install.ps1 -Variant iq3_xxs -LaunchTray
 .EXAMPLE
     .\install.ps1 -SkipModel -CudaArch 89
 #>
@@ -24,7 +24,6 @@
 param(
     [ValidateSet("iq3_xxs", "apex_mini", "heretic_iq3")]
     [string]$Variant = "iq3_xxs",
-    [string]$LimitRate = "",
     [string]$CudaArch = "",
     [switch]$SkipModel,
     [switch]$SkipBuild,
@@ -95,9 +94,7 @@ if (-not $SkipBuild -and -not $cudaPath) {
         $zipName = Split-Path -Leaf $rel
         $zipPath = Join-Path $tmpDir $zipName
         Write-Host "  Fetching $pkg ($zipName)..."
-        $curlArgs = @("-fL", "-C", "-", "--retry", "5")
-        if ($LimitRate) { $curlArgs += @("--limit-rate", $LimitRate) }
-        $curlArgs += @("-o", $zipPath, ($baseUrl + $rel))
+        $curlArgs = @("-fL", "-C", "-", "--retry", "5", "-o", $zipPath, ($baseUrl + $rel))
         & curl.exe @curlArgs
         if ($LASTEXITCODE -ne 0) { throw "Failed downloading $pkg" }
 
@@ -132,9 +129,7 @@ if (-not $SkipBuild) {
 # 4. Download abliterated Mistral 5 Nano model
 if (-not $SkipModel) {
     Write-Step "Downloading Mistral 5 Nano ($Variant) with automatic resume..."
-    $dlParams = @{ Variant = $Variant }
-    if ($LimitRate) { $dlParams["LimitRate"] = $LimitRate }
-    & (Join-Path $Root "scripts\download-model.ps1") @dlParams
+    & (Join-Path $Root "scripts\download-model.ps1") -Variant $Variant
 }
 
 # 5. Install Desktop & Start Menu shortcuts

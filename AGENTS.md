@@ -40,8 +40,6 @@ Target hardware profiles:
    - **Best quality/speed (`3.41 bpw`, `40.60 GB`, `KLD 0.096`, `Top-1 87.75%`):** `Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF` → `IQ3_XXS`
    - **Slightly smaller (`3.32 bpw`, `39.51 GB`, `KLD 0.133`):** `mudler/NemoChonk-Nano-95B-A7B-Uncensored-APEX-GGUF` → `APEX-I-Mini`
    - **Do NOT use `IQ2_*` GGUFs:** quality collapses (`KLD 0.35–1.31`).
-6. **Network Rate Limiting:**
-   On powerline or constrained links, always pass `-LimitRate 4500K` to `install.ps1` or `scripts/download-model.ps1`.
 
 ---
 
@@ -49,7 +47,7 @@ Target hardware profiles:
 
 ### Full unattended setup (Windows)
 ```powershell
-.\install.ps1 -Variant iq3_xxs -LimitRate 4500K -LaunchTray
+.\install.ps1 -Variant iq3_xxs -LaunchTray
 ```
 
 ### Rebuild after editing C++ / Tray / Patch
