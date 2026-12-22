@@ -147,8 +147,19 @@ if (-not $hasNinja -or $Force) {
 $msvcDir = Join-Path $Toolchain "msvc"
 $msvcLegacyDir = Join-Path $Toolchain "msvc-14.42"
 $msvcVcvars = Join-Path $msvcDir "VC\Auxiliary\Build\vcvars64.bat"
+$msvcVcvarsAll = Join-Path $msvcDir "VC\Auxiliary\Build\vcvarsall.bat"
 $legacyVcvars = Join-Path $msvcLegacyDir "VC\Auxiliary\Build\vcvars64.bat"
 $sysVs = Find-SystemVS
+
+# Ensure vcvarsall.bat exists next to vcvars64.bat (CUDA nvcc walks upward looking specifically for VC\Auxiliary\Build\vcvarsall.bat!)
+foreach ($v64 in @($msvcVcvars, $legacyVcvars)) {
+    if (Test-Path -LiteralPath $v64) {
+        $vall = Join-Path (Split-Path -Parent $v64) "vcvarsall.bat"
+        if (-not (Test-Path -LiteralPath $vall)) {
+            [IO.File]::WriteAllText($vall, "@echo off`r`ncall `"%~dp0vcvars64.bat`"`r`n", [Text.Encoding]::ASCII)
+        }
+    }
+}
 
 # Repair any nested VC\VC directory from earlier Copy-Item runs without re-downloading
 $nestedVc = Join-Path $msvcDir "VC\VC"
@@ -420,12 +431,16 @@ if ($msvcVcvarsReady) {
     }
     $redistPathStr = if ($redistDirs.Count -gt 0) { ($redistDirs -join ";") + ";" } else { "" }
 
-    # Generate clean self-contained vcvars64.bat (force VSLANG=1033 English for CUDA nvcc!)
+    # Generate clean self-contained vcvars64.bat + vcvarsall.bat (CUDA nvcc requires VC\Auxiliary\Build\vcvarsall.bat and VSLANG=1033!)
     $auxDir = Join-Path $msvcDir "VC\Auxiliary\Build"
     New-Item -ItemType Directory -Force -Path $auxDir | Out-Null
     $vcvarsContent = @"
 @echo off
 set "VSLANG=1033"
+set "VSCMD_VER=17.12.0"
+set "Platform=x64"
+set "VSCMD_ARG_TGT_ARCH=x64"
+set "VSCMD_ARG_HOST_ARCH=x64"
 set "VCToolsInstallDir=$msvcDir\VC\Tools\MSVC\$vcVer\"
 set "WindowsSdkDir=$sdkRoot\"
 set "WindowsSDKVersion=$sdkVer\"
@@ -434,6 +449,7 @@ set "INCLUDE=%VCToolsInstallDir%include;%WindowsSdkDir%Include\$sdkVer\ucrt;%Win
 set "LIB=%VCToolsInstallDir%lib\x64;%WindowsSdkDir%Lib\$sdkVer\ucrt\x64;%WindowsSdkDir%Lib\$sdkVer\um\x64;%LIB%"
 "@
     [IO.File]::WriteAllText($msvcVcvars, $vcvarsContent, [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText($msvcVcvarsAll, "@echo off`r`ncall `"%~dp0vcvars64.bat`"`r`n", [Text.Encoding]::ASCII)
     Step "Portable MSVC $vcVer (en-US) + Windows SDK $sdkVer ready!"
 }
 

@@ -137,91 +137,25 @@ if (Test-Path -LiteralPath $cacheFile) {
     }
 }
 
-$diagDir = Join-Path ([IO.Path]::GetTempPath()) "lenano-diag"
-New-Item -ItemType Directory -Force -Path (Join-Path $diagDir "spy") | Out-Null
-$spyCode = @'
-#include <stdio.h>
-#include <stdlib.h>
-int main(int argc, char **argv) {
-    char logp[512];
-    snprintf(logp, sizeof(logp), "%s\\spy.log", getenv("DIAGDIR"));
-    FILE *f = fopen(logp, "a");
-    if (f) {
-        fprintf(f, "ARGC=%d\n", argc);
-        for (int i = 0; i < argc; i++) fprintf(f, "  ARG[%d]=%s\n", i, argv[i]);
-        fflush(f);
-    }
-    const char *real_cl = getenv("REAL_CL");
-    static char cmd[32768];
-    int n = snprintf(cmd, sizeof(cmd), "\"\"%s\"", real_cl);
-    for (int i = 1; i < argc; i++) n += snprintf(cmd + n, sizeof(cmd) - n, " \"%s\"", argv[i]);
-    n += snprintf(cmd + n, sizeof(cmd) - n, "\"");
-    if (f) { fprintf(f, "RUN=%s\n", cmd); fflush(f); }
-    FILE *p = _popen(cmd, "r");
-    char buf[4096];
-    size_t r;
-    while (p && (r = fread(buf, 1, sizeof(buf), p)) > 0) {
-        fwrite(buf, 1, r, stdout);
-        if (f) fwrite(buf, 1, r, f);
-    }
-    int rc = p ? _pclose(p) : 99;
-    if (f) { fprintf(f, "\nEXIT=%d\n---\n", rc); fclose(f); }
-    return rc;
+# Ensure vcvarsall.bat exists next to portable vcvars64.bat (required by CUDA nvcc host-compiler detection)
+$vcvarsAll = Join-Path (Split-Path -Parent $vcvars) "vcvarsall.bat"
+if (-not (Test-Path -LiteralPath $vcvarsAll)) {
+    [IO.File]::WriteAllText($vcvarsAll, "@echo off`r`ncall `"%~dp0vcvars64.bat`"`r`n", [Text.Encoding]::ASCII)
 }
-'@
-[IO.File]::WriteAllText((Join-Path $diagDir "spy.c"), $spyCode, [Text.Encoding]::ASCII)
 
 $cmd = @"
 @echo off
 call "$vcvars"
 if errorlevel 1 exit /b %errorlevel%
 set "VSLANG=1033"
+set "VSCMD_VER=17.12.0"
 set "Platform=x64"
 set "VSCMD_ARG_TGT_ARCH=x64"
 set "VSCMD_ARG_HOST_ARCH=x64"
+set "NVCC_PREPEND_FLAGS=--use-local-env"
 set "CUDA_PATH=$cudaPath"
 set "PATH=$cudaPath\bin;%PATH%"
-where cl.exe
-where rc.exe
-where mt.exe
 "$nvcc" --version
-echo [Lenano-Diag] Testing cl.exe compile+run (AVX2)...
-set "DIAGDIR=%TEMP%\lenano-diag"
-if not exist "%DIAGDIR%" mkdir "%DIAGDIR%"
-(
-  echo #include ^<immintrin.h^>
-  echo #include ^<stdio.h^>
-  echo int main^(^) { __m256i a = _mm256_setzero_si256^(^); printf^("AVX2_OK %%d\n", _mm256_extract_epi32^(a,0^)^); return 0; }
-) > "%DIAGDIR%\t_avx.c"
-cl.exe /nologo /O2 /arch:AVX2 "%DIAGDIR%\t_avx.c" /Fe:"%DIAGDIR%\t_avx.exe" /Fo:"%DIAGDIR%\t_avx.obj"
-echo [Lenano-Diag] cl exit=%errorlevel%
-if exist "%DIAGDIR%\t_avx.exe" (
-  "%DIAGDIR%\t_avx.exe"
-  echo [Lenano-Diag] t_avx run exit=%errorlevel%
-)
-echo [Lenano-Diag] Testing nvcc -v --keep...
-(
-  echo __global__ void k^(^) {}
-  echo int main^(^) { return 0; }
-) > "%DIAGDIR%\t_cu.cu"
-echo [Lenano-Diag] Testing nvcc with --use-local-env...
-"$nvcc" --use-local-env -v -allow-unsupported-compiler -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj"
-if not errorlevel 1 (
-  echo [Lenano-Diag] nvcc --use-local-env PASSED!
-  set "NVCC_PREPEND_FLAGS=--use-local-env"
-  goto diag_ok
-)
-echo [Lenano-Diag] nvcc failed! Building cl.exe spy to capture exact nvcc->cl invocation...
-for /f "delims=" %%C in ('where cl.exe') do set "REAL_CL=%%C"
-del /f /q "%DIAGDIR%\spy.log" 2>nul
-cl.exe /nologo "%DIAGDIR%\spy.c" /Fe:"%DIAGDIR%\spy\cl.exe" /Fo:"%DIAGDIR%\spy.obj"
-"$nvcc" --use-local-env -ccbin "%DIAGDIR%\spy" -allow-unsupported-compiler -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj"
-echo === SPY LOG ===
-type "%DIAGDIR%\spy.log"
-exit /b 1
-
-:diag_ok
-echo [Lenano-Diag] nvcc smoke PASSED!
 "$cmake" -S "$Root" -B "$BuildDir" $genArgs ^
   -DCMAKE_BUILD_TYPE=Release ^
   "-DGIT_EXECUTABLE=$git" ^
