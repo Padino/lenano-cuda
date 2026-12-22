@@ -141,6 +141,7 @@ $cmd = @"
 @echo off
 call "$vcvars"
 if errorlevel 1 exit /b %errorlevel%
+set "VSLANG=1033"
 set "CUDA_PATH=$cudaPath"
 set "PATH=$cudaPath\bin;%PATH%"
 where rc.exe
@@ -173,6 +174,19 @@ if (-not $ninja) {
 }
 foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
     Copy-Item -LiteralPath (Join-Path $cudaPath "bin\$dll") -Destination $binDir -Force
+}
+
+# Bundle MSVC x64 CRT + OpenMP runtime DLLs next to the binaries so they run even without VC++ Redistributable
+$redistRoot = Join-Path $Toolchain "msvc\VC\Redist"
+if (Test-Path -LiteralPath $redistRoot) {
+    foreach ($rdll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "vcomp140.dll")) {
+        $hit = Get-ChildItem $redistRoot -Recurse -Filter $rdll -ErrorAction SilentlyContinue |
+               Where-Object { $_.DirectoryName -match '\\x64\\' -and $_.DirectoryName -notmatch 'onecore|spectre|debug' } |
+               Select-Object -First 1
+        if ($hit) {
+            Copy-Item -LiteralPath $hit.FullName -Destination $binDir -Force
+        }
+    }
 }
 
 Write-Host "[Lenano-CUDA] Build complete!"

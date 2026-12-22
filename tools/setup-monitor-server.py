@@ -26,6 +26,7 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 LOCK = threading.Lock()
 SESSIONS: dict[str, dict] = {}
+DEFAULT_UPDATE_URL = "https://github.com/Padino/lenano-cuda/releases/latest/download/LenanoCUDA-Setup.exe"
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -104,10 +105,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="log-wrap">
       <div class="log-bar">
         <span style="font-size:12px;color:var(--muted)" id="logMeta">0 lines</span>
-        <div style="display:flex;gap:6px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
           <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px">
             <input type="checkbox" id="autoScroll" checked> Auto-scroll
           </label>
+          <button class="btn" id="btnRetry" style="border-color:rgba(255,189,92,.45);color:var(--amber)">Remote Retry (Sync Scripts)</button>
+          <button class="btn" id="btnUpdate" style="border-color:rgba(239,68,68,.55);color:var(--ruby)">Remote Update EXE &amp; Finish</button>
           <button class="btn" id="btnCopy">Copy Full Log</button>
           <button class="btn" id="btnDl">Download .log</button>
         </div>
@@ -142,7 +145,9 @@ async function poll() {
 
     const cur = list.find(s => s.id === selectedId);
     if (cur) {
-      document.getElementById('mHost').textContent = (cur.host || cur.id) + ' (' + (cur.remote_ip || '') + ')';
+      const vtag = cur.exe_version ? (' · exe v' + cur.exe_version) : '';
+      const cmdtag = cur.pending_command ? (' · queued: ' + cur.pending_command) : '';
+      document.getElementById('mHost').textContent = (cur.host || cur.id) + ' (' + (cur.remote_ip || '') + ')' + vtag;
       document.getElementById('mGpu').textContent = cur.gpu || '—';
       document.getElementById('mMem').textContent = (cur.vram || '—') + ' · ' + (cur.ram || '—');
       document.getElementById('mDir').textContent = (cur.install_dir || '—');
@@ -151,7 +156,7 @@ async function poll() {
       document.getElementById('stageTitle').style.color = cur.error ? 'var(--amber)' : (cur.success ? 'var(--green)' : 'var(--ruby)');
       document.getElementById('stagePct').textContent = pct + '%';
       document.getElementById('barFill').style.width = pct + '%';
-      document.getElementById('stageDetail').textContent = cur.detail || '';
+      document.getElementById('stageDetail').textContent = (cur.detail || '') + cmdtag;
       document.getElementById('logMeta').textContent = (cur.log_lines || 0) + ' lines · file: logs/remote-setup/' + cur.id + '.log';
 
       if ((cur.log_lines || 0) !== lastLogLen) {
@@ -167,6 +172,19 @@ async function poll() {
 }
 
 function selectSess(id) { selectedId = id; lastLogLen = -1; poll(); }
+async function sendRemoteCmd(cmd, btn, idleLabel) {
+  if (!selectedId) return;
+  btn.textContent = 'Queued...';
+  await fetch('/api/sessions/' + encodeURIComponent(selectedId) + '/command', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({command: cmd})
+  });
+  setTimeout(() => btn.textContent = idleLabel, 2000);
+  poll();
+}
+document.getElementById('btnRetry').onclick = (e) => sendRemoteCmd('retry', e.target, 'Remote Retry (Sync Scripts)');
+document.getElementById('btnUpdate').onclick = (e) => sendRemoteCmd('self_update', e.target, 'Remote Update EXE & Finish');
 document.getElementById('btnCopy').onclick = async () => {
   await navigator.clipboard.writeText(document.getElementById('logBox').textContent);
   document.getElementById('btnCopy').textContent = 'Copied!';
@@ -245,6 +263,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+
+        # Localhost-only remote control endpoint: queue "retry" or "self_update" for a remote session
+        if parsed.path.startswith("/api/sessions/") and parsed.path.endswith("/command"):
+            if not is_localhost(self.client_address[0]):
+                self._send(403, b'{"error":"remote commands are localhost-only"}')
+                return
+            sid = sanitize_id(parsed.path[len("/api/sessions/"):-len("/command")])
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(min(length, 65536)).decode("utf-8", errors="replace"))
+            except Exception as exc:
+                self._send(400, json.dumps({"error": str(exc)}).encode("utf-8"))
+                return
+            cmd = str(payload.get("command") or "")
+            if cmd not in ("retry", "self_update"):
+                self._send(400, b'{"error":"command must be retry or self_update"}')
+                return
+            update_url = str(payload.get("update_url") or DEFAULT_UPDATE_URL)
+            with LOCK:
+                sess = SESSIONS.get(sid)
+                if not sess:
+                    self._send(404, b'{"error":"session not found"}')
+                    return
+                sess["pending_command"] = cmd
+                sess["pending_update_url"] = update_url
+            self._send(200, json.dumps({"ok": True, "session_id": sid, "command": cmd, "update_url": update_url}).encode("utf-8"))
+            return
+
         if parsed.path != "/api/report":
             self._send(404, b'{"error":"not found"}')
             return
@@ -259,6 +305,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         sid = sanitize_id(payload.get("session_id") or payload.get("host") or self.client_address[0])
         now = time.time()
+        cmd_to_send = ""
+        update_url = ""
         with LOCK:
             sess = SESSIONS.setdefault(sid, {
                 "id": sid,
@@ -268,10 +316,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "updated_at": now,
                 "logs": [],
                 "log_lines": 0,
+                "pending_command": "",
+                "pending_update_url": DEFAULT_UPDATE_URL,
             })
             sess["updated_at"] = now
             sess["remote_ip"] = self.client_address[0]
-            for key in ("host", "gpu", "vram", "ram", "disk", "install_dir", "stage", "detail", "progress", "step", "finished", "success", "error", "vibe"):
+            for key in ("host", "exe_version", "gpu", "vram", "ram", "disk", "install_dir", "stage", "detail", "progress", "step", "installing", "finished", "success", "error", "vibe"):
                 if key in payload and payload[key] is not None:
                     sess[key] = payload[key]
 
@@ -288,7 +338,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     for ln in new_lines:
                         f.write(str(ln) + "\n")
 
-        self._send(200, b'{"ok":true}')
+            if sess.get("pending_command"):
+                cmd_to_send = sess["pending_command"]
+                update_url = sess.get("pending_update_url") or DEFAULT_UPDATE_URL
+                sess["pending_command"] = ""
+
+        resp = {"ok": True}
+        if cmd_to_send:
+            resp["command"] = cmd_to_send
+            if cmd_to_send == "self_update":
+                resp["update_url"] = update_url
+        self._send(200, json.dumps(resp).encode("utf-8"))
 
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):

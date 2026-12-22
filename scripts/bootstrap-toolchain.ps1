@@ -169,16 +169,18 @@ if (-not $Force) {
         $hasMt = (Get-ChildItem (Join-Path $msvcDir "WindowsKits") -Recurse -Filter "mt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1) -or
                  (Test-Path "C:\Program Files (x86)\Windows Kits\10\bin")
         $hasCrt = (Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "vcruntime.h" -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($hasRc -and $hasMt -and $hasCrt -and ($vcvTxt -match 'WindowsSdkDir')) {
+        $hasEnClui = (Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "clui.dll" -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq "1033" } | Select-Object -First 1)
+        $hasRedist = (Get-ChildItem (Join-Path $msvcDir "VC\Redist") -Recurse -Filter "vcruntime140.dll" -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($hasRc -and $hasMt -and $hasCrt -and $hasEnClui -and $hasRedist -and ($vcvTxt -match 'WindowsSdkDir') -and ($vcvTxt -match 'VSLANG=1033')) {
             $msvcVcvarsReady = $true
         }
     }
 }
 
 if ($msvcVcvarsReady) {
-    Step "Compatible MSVC toolset + Windows SDK (rc.exe & mt.exe) already present."
+    Step "Compatible MSVC toolset (en-US) + Windows SDK (rc.exe & mt.exe) + CRT redist already present."
 } else {
-    Step "Installing portable MSVC 14.42 + Windows 11 SDK (official Microsoft channel, zero UAC)..."
+    Step "Installing portable MSVC 14.42 (en-US) + Windows 11 SDK (official Microsoft channel, zero UAC)..."
     $chan = Invoke-RestMethod -Uri "https://aka.ms/vs/17/release/channel"
     $vsmanUrl = ($chan.channelItems | Where-Object { $_.id -eq "Microsoft.VisualStudio.Manifests.VisualStudio" } | Select-Object -First 1).payloads[0].url
     if (-not $vsmanUrl) { throw "Failed to resolve VisualStudio.vsman from Microsoft channel." }
@@ -187,10 +189,16 @@ if ($msvcVcvarsReady) {
     Download-File $vsmanUrl $vsmanPath
     $man = Get-Content -LiteralPath $vsmanPath -Raw | ConvertFrom-Json
 
+    # Strictly prefer language-neutral or en-US packages (CUDA nvcc requires English cl.exe banner "for x64"!)
     $pkgMap = @{}
     foreach ($p in $man.packages) {
         $k = $p.id.ToLower()
-        if (-not $pkgMap.ContainsKey($k)) { $pkgMap[$k] = $p }
+        $lang = if ($p.PSObject.Properties['language']) { [string]$p.language } else { "" }
+        if (-not $lang -or $lang -ieq "en-US") {
+            $pkgMap[$k] = $p
+        } elseif (-not $pkgMap.ContainsKey($k)) {
+            $pkgMap[$k] = $p
+        }
     }
 
     # Prefer 14.42 (verified with CUDA 12.8.1), else highest 14.4x
@@ -205,55 +213,84 @@ if ($msvcVcvarsReady) {
     if (-not $targetMsvcVer) { $targetMsvcVer = ($msvcVers | Select-Object -Last 1) }
     if (-not $targetMsvcVer) { throw "Could not find MSVC 14.4x package in VS 17 manifest." }
 
-    Write-Host "  Selected MSVC version: $targetMsvcVer"
-    $msvcPkgs = @(
+    Write-Host "  Selected MSVC version: $targetMsvcVer (en-US)"
+    $allMsvcPkgs = @(
         "microsoft.vc.$targetMsvcVer.tools.hostx64.targetx64.base",
         "microsoft.vc.$targetMsvcVer.tools.hostx64.targetx64.res.base",
         "microsoft.vc.$targetMsvcVer.crt.headers.base",
         "microsoft.vc.$targetMsvcVer.crt.x64.desktop.base",
         "microsoft.vc.$targetMsvcVer.crt.x64.store.base",
-        "microsoft.vc.$targetMsvcVer.crt.x64.onecore.desktop.base"
+        "microsoft.vc.$targetMsvcVer.crt.x64.onecore.desktop.base",
+        "microsoft.vc.$targetMsvcVer.crt.redist.x64.base"
     )
 
     $existingCl = Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "cl.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
     $existingCrt = Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "vcruntime.h" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $existingEnClui = Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "clui.dll" -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq "1033" } | Select-Object -First 1
+    $existingRedist = Get-ChildItem (Join-Path $msvcDir "VC\Redist") -Recurse -Filter "vcruntime140.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+
+    $pkgsToFetch = @()
     if ($existingCl -and $existingCrt -and -not $Force) {
         Write-Host "  Reusing already-extracted portable MSVC compiler + CRT at $($existingCl.FullName)"
+        if (-not $existingEnClui) {
+            Write-Host "  Adding English (1033) clui.dll resource pack required by CUDA nvcc..."
+            $pkgsToFetch += "microsoft.vc.$targetMsvcVer.tools.hostx64.targetx64.res.base"
+        }
+        if (-not $existingRedist) {
+            Write-Host "  Adding MSVC x64 CRT/OpenMP redistributable runtime DLLs..."
+            $pkgsToFetch += "microsoft.vc.$targetMsvcVer.crt.redist.x64.base"
+        }
     } else {
         if (Test-Path $msvcDir) { Remove-Item -Recurse -Force $msvcDir }
         New-Item -ItemType Directory -Force -Path $msvcDir | Out-Null
+        $pkgsToFetch = $allMsvcPkgs
+    }
 
-        foreach ($pkgId in $msvcPkgs) {
-            $p = $pkgMap[$pkgId]
-            if (-not $p) { continue }
-            foreach ($pl in $p.payloads) {
-                $vsixPath = Join-Path $TmpRoot ("vsix\" + ($pkgId -replace '[^a-zA-Z0-9._-]', '_') + ".vsix")
-                Write-Host "  Fetching $pkgId..."
-                Download-File $pl.url $vsixPath $pl.sha256
-                $extDir = Join-Path $TmpRoot "vsix-ext"
-                if (Test-Path $extDir) { Remove-Item -Recurse -Force $extDir }
-                Extract-Zip $vsixPath $extDir
-                $contentsVc = Join-Path $extDir "Contents\VC"
-                if (Test-Path $contentsVc) {
-                    Merge-Dir $contentsVc (Join-Path $msvcDir "VC")
-                }
-                Remove-Item -Recurse -Force $extDir, $vsixPath -ErrorAction SilentlyContinue
+    foreach ($pkgId in $pkgsToFetch) {
+        $p = $pkgMap[$pkgId]
+        if (-not $p) { continue }
+        foreach ($pl in $p.payloads) {
+            $vsixPath = Join-Path $TmpRoot ("vsix\" + ($pkgId -replace '[^a-zA-Z0-9._-]', '_') + ".vsix")
+            Write-Host "  Fetching $pkgId..."
+            Download-File $pl.url $vsixPath $pl.sha256
+            $extDir = Join-Path $TmpRoot "vsix-ext"
+            if (Test-Path $extDir) { Remove-Item -Recurse -Force $extDir }
+            Extract-Zip $vsixPath $extDir
+            $contentsVc = Join-Path $extDir "Contents\VC"
+            if (Test-Path $contentsVc) {
+                Merge-Dir $contentsVc (Join-Path $msvcDir "VC")
+            }
+            Remove-Item -Recurse -Force $extDir, $vsixPath -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Remove any non-English clui.dll locale folders (e.g. 1029 cs-CZ) so cl.exe always emits English "for x64" for nvcc
+    $clBinDirs = Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "cl.exe" -ErrorAction SilentlyContinue | ForEach-Object { $_.DirectoryName } | Select-Object -Unique
+    foreach ($cbd in $clBinDirs) {
+        foreach ($sub in (Get-ChildItem $cbd -Directory -ErrorAction SilentlyContinue)) {
+            if ($sub.Name -match '^\d{4}$' -and $sub.Name -ne "1033") {
+                Write-Host "  Removing non-English MSVC resource folder $($sub.FullName)..."
+                Remove-Item -Recurse -Force $sub.FullName -ErrorAction SilentlyContinue
             }
         }
     }
 
-    # Check if a system Windows 10/11 SDK already exists; if not, unpack Win11 SDK 10.0.26100 via msiexec /a (zero UAC!)
+    # Check if a system OR already-unpacked portable Windows 10/11 SDK exists; if not, unpack via msiexec /a (zero UAC!)
     $sdkRoot = ""
     $sdkVer = ""
-    $sysKits = "C:\Program Files (x86)\Windows Kits\10"
-    if (Test-Path (Join-Path $sysKits "Include")) {
-        $foundVer = Get-ChildItem (Join-Path $sysKits "Include") -Directory | Where-Object {
-            (Test-Path (Join-Path $_.FullName "um\windows.h")) -and (Test-Path (Join-Path $sysKits "Lib\$($_.Name)\um\x64\kernel32.lib"))
-        } | Sort-Object Name -Descending | Select-Object -First 1
-        if ($foundVer) {
-            $sdkRoot = $sysKits
-            $sdkVer = $foundVer.Name
-            Write-Host "  Reusing installed Windows SDK $sdkVer at $sdkRoot"
+    foreach ($candKits in @((Join-Path $msvcDir "WindowsKits\Windows Kits\10"), "C:\Program Files (x86)\Windows Kits\10")) {
+        if (Test-Path (Join-Path $candKits "Include")) {
+            $foundVer = Get-ChildItem (Join-Path $candKits "Include") -Directory | Where-Object {
+                (Test-Path (Join-Path $_.FullName "um\windows.h")) -and (Test-Path (Join-Path $candKits "Lib\$($_.Name)\um\x64\kernel32.lib"))
+            } | Sort-Object Name -Descending | Select-Object -First 1
+            $hasTools = (Get-ChildItem (Join-Path $candKits "bin") -Recurse -Filter "rc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1) -and
+                        (Get-ChildItem (Join-Path $candKits "bin") -Recurse -Filter "mt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1)
+            if ($foundVer -and $hasTools) {
+                $sdkRoot = $candKits
+                $sdkVer = $foundVer.Name
+                Write-Host "  Reusing Windows SDK $sdkVer at $sdkRoot"
+                break
+            }
         }
     }
 
@@ -356,20 +393,35 @@ if ($msvcVcvarsReady) {
     if (-not $vcToolDir) { throw "Extracted MSVC toolset directory missing under $msvcDir\VC\Tools\MSVC" }
     $vcVer = $vcToolDir.Name
 
-    # Generate clean self-contained vcvars64.bat
+    # Locate MSVC x64 redist DLL directories (vcruntime140.dll, msvcp140.dll, vcomp140.dll)
+    $redistDirs = New-Object System.Collections.Generic.List[string]
+    if (Test-Path (Join-Path $msvcDir "VC\Redist")) {
+        foreach ($dll in @("vcruntime140.dll", "vcomp140.dll")) {
+            $hit = Get-ChildItem (Join-Path $msvcDir "VC\Redist") -Recurse -Filter $dll -ErrorAction SilentlyContinue |
+                   Where-Object { $_.DirectoryName -match '\\x64\\' -and $_.DirectoryName -notmatch 'onecore|spectre|debug' } |
+                   Select-Object -First 1
+            if ($hit -and -not $redistDirs.Contains($hit.DirectoryName)) {
+                $redistDirs.Add($hit.DirectoryName)
+            }
+        }
+    }
+    $redistPathStr = if ($redistDirs.Count -gt 0) { ($redistDirs -join ";") + ";" } else { "" }
+
+    # Generate clean self-contained vcvars64.bat (force VSLANG=1033 English for CUDA nvcc!)
     $auxDir = Join-Path $msvcDir "VC\Auxiliary\Build"
     New-Item -ItemType Directory -Force -Path $auxDir | Out-Null
     $vcvarsContent = @"
 @echo off
+set "VSLANG=1033"
 set "VCToolsInstallDir=$msvcDir\VC\Tools\MSVC\$vcVer\"
 set "WindowsSdkDir=$sdkRoot\"
 set "WindowsSDKVersion=$sdkVer\"
-set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;$sdkBinPathStr;%PATH%"
+set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;$redistPathStr$sdkBinPathStr;%PATH%"
 set "INCLUDE=%VCToolsInstallDir%include;%WindowsSdkDir%Include\$sdkVer\ucrt;%WindowsSdkDir%Include\$sdkVer\shared;%WindowsSdkDir%Include\$sdkVer\um;%WindowsSdkDir%Include\$sdkVer\winrt;%WindowsSdkDir%Include\$sdkVer\cppwinrt;%INCLUDE%"
 set "LIB=%VCToolsInstallDir%lib\x64;%WindowsSdkDir%Lib\$sdkVer\ucrt\x64;%WindowsSdkDir%Lib\$sdkVer\um\x64;%LIB%"
 "@
     [IO.File]::WriteAllText($msvcVcvars, $vcvarsContent, [Text.Encoding]::ASCII)
-    Step "Portable MSVC $vcVer + Windows SDK $sdkVer ready!"
+    Step "Portable MSVC $vcVer (en-US) + Windows SDK $sdkVer ready!"
 }
 
 # ============================================================================

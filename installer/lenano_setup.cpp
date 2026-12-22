@@ -74,6 +74,9 @@ constexpr int kSideW = 216;
 constexpr UINT WM_WIZ_UPDATE = WM_APP + 10;
 constexpr UINT WM_WIZ_LOG    = WM_APP + 11;
 constexpr UINT WM_WIZ_DONE   = WM_APP + 12;
+constexpr UINT WM_WIZ_REMOTE = WM_APP + 13;
+
+constexpr const char * kSetupExeVersion = "0.2.2";
 
 constexpr int ID_EDIT_DIR    = 101;
 constexpr int ID_EDIT_LOG    = 102;
@@ -139,6 +142,8 @@ struct WizardState {
     bool finished = false;
     bool success = false;
     bool cancelled = false;
+    bool auto_start = false;
+    bool installing = false;
     std::wstring error_summary;
     std::wstring vibe_status = L"Not detected";
     bool copied_log = false;
@@ -159,11 +164,17 @@ float g_dpi = 1.0f;
 std::vector<HitBox> g_hits;
 std::string g_hover;
 std::atomic<bool> g_cancel{false};
-std::atomic<bool> g_reporter_run{false};
+std::atomic<bool> g_app_alive{true};
+std::atomic<bool> g_remote_busy{false};
 HANDLE g_job = nullptr;
 std::thread g_worker;
 std::thread g_reporter;
 fs::path g_setup_log_file;
+std::wstring g_pending_update_url;
+
+void post_log(const std::wstring & line);
+void trigger_install_start(bool from_controls);
+std::wstring widen(const std::string & s);
 
 std::string narrow(const std::wstring & w) {
     if (w.empty()) return {};
@@ -188,32 +199,70 @@ std::string json_escape(const std::string & s) {
     return out;
 }
 
-void http_post_json(const std::wstring & url, const std::string & body) {
-    if (url.empty()) return;
+std::string json_get_string(const std::string & body, const std::string & key) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = body.find(pat);
+    if (pos == std::string::npos) return {};
+    pos = body.find(':', pos + pat.size());
+    if (pos == std::string::npos) return {};
+    pos++;
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t')) pos++;
+    if (pos >= body.size() || body[pos] != '"') return {};
+    pos++;
+    std::string out;
+    while (pos < body.size() && body[pos] != '"') {
+        if (body[pos] == '\\' && pos + 1 < body.size()) {
+            pos++;
+            if (body[pos] == 'n') out.push_back('\n');
+            else if (body[pos] == 'r') out.push_back('\r');
+            else if (body[pos] == 't') out.push_back('\t');
+            else out.push_back(body[pos]);
+        } else {
+            out.push_back(body[pos]);
+        }
+        pos++;
+    }
+    return out;
+}
+
+std::string http_post_json(const std::wstring & url, const std::string & body) {
+    if (url.empty()) return {};
     URL_COMPONENTSW uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256]{}, path[1024]{};
     uc.lpszHostName = host; uc.dwHostNameLength = 256;
     uc.lpszUrlPath  = path; uc.dwUrlPathLength  = 1024;
-    if (!WinHttpCrackUrl(url.c_str(), DWORD(url.size()), 0, &uc)) return;
+    if (!WinHttpCrackUrl(url.c_str(), DWORD(url.size()), 0, &uc)) return {};
 
-    HINTERNET hSess = WinHttpOpen(L"LenanoSetup/0.2", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
-    if (!hSess) return;
-    WinHttpSetTimeouts(hSess, 800, 800, 1200, 1200);
+    std::string resp;
+    HINTERNET hSess = WinHttpOpen(L"LenanoSetup/0.2.2", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    if (!hSess) return {};
+    WinHttpSetTimeouts(hSess, 1000, 1200, 1500, 2000);
     HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
     if (hConn) {
         DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
         HINTERNET hReq = WinHttpOpenRequest(hConn, L"POST", path[0] ? path : L"/api/report", nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
         if (hReq) {
             LPCWSTR hdr = L"Content-Type: application/json\r\n";
-            if (WinHttpSendRequest(hReq, hdr, -1L, const_cast<char *>(body.data()), DWORD(body.size()), DWORD(body.size()), 0)) {
-                WinHttpReceiveResponse(hReq, nullptr);
+            if (WinHttpSendRequest(hReq, hdr, -1L, const_cast<char *>(body.data()), DWORD(body.size()), DWORD(body.size()), 0) &&
+                WinHttpReceiveResponse(hReq, nullptr)) {
+                DWORD avail = 0;
+                while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0 && resp.size() < 65536) {
+                    std::string chunk(avail, '\0');
+                    DWORD got = 0;
+                    if (WinHttpReadData(hReq, chunk.data(), avail, &got) && got > 0) {
+                        resp.append(chunk.data(), got);
+                    } else {
+                        break;
+                    }
+                }
             }
             WinHttpCloseHandle(hReq);
         }
         WinHttpCloseHandle(hConn);
     }
     WinHttpCloseHandle(hSess);
+    return resp;
 }
 
 void flush_remote_report(bool reset_log = false) {
@@ -226,6 +275,7 @@ void flush_remote_report(bool reset_log = false) {
         std::ostringstream os;
         os << "{\"session_id\":\"" << json_escape(narrow(g.host_name))
            << "\",\"host\":\"" << json_escape(narrow(g.host_name))
+           << "\",\"exe_version\":\"" << kSetupExeVersion
            << "\",\"gpu\":\"" << json_escape(narrow(g.hw.gpu_name))
            << "\",\"vram\":\"" << json_escape(narrow(g.hw.gpu_vram))
            << "\",\"ram\":\"" << json_escape(narrow(g.hw.ram_info))
@@ -235,6 +285,7 @@ void flush_remote_report(bool reset_log = false) {
            << "\",\"detail\":\"" << json_escape(narrow(g.stage_detail))
            << "\",\"step\":" << g.active_step
            << ",\"progress\":" << std::fixed << std::setprecision(4) << g.progress
+           << ",\"installing\":" << (g.installing ? "true" : "false")
            << ",\"finished\":" << (g.finished ? "true" : "false")
            << ",\"success\":" << (g.success ? "true" : "false")
            << ",\"error\":\"" << json_escape(narrow(g.error_summary))
@@ -249,7 +300,123 @@ void flush_remote_report(bool reset_log = false) {
         g.pending_remote_lines.clear();
         payload = os.str();
     }
-    http_post_json(url, payload);
+    std::string resp = http_post_json(url, payload);
+    if (!resp.empty() && !g_remote_busy.load()) {
+        std::string cmd = json_get_string(resp, "command");
+        if (cmd == "retry") {
+            g_remote_busy = true;
+            if (g_hwnd) PostMessageW(g_hwnd, WM_WIZ_REMOTE, 1, 0);
+        } else if (cmd == "self_update") {
+            std::string uurl = json_get_string(resp, "update_url");
+            if (uurl.empty()) uurl = "https://github.com/Padino/lenano-cuda/releases/latest/download/LenanoCUDA-Setup.exe";
+            {
+                std::lock_guard lk(g.mu);
+                g_pending_update_url = widen(uurl);
+            }
+            g_remote_busy = true;
+            if (g_hwnd) PostMessageW(g_hwnd, WM_WIZ_REMOTE, 2, 0);
+        }
+    }
+}
+
+void perform_self_update_and_relaunch(const std::wstring & update_url) {
+    post_log(L"[Remote] Downloading latest LenanoCUDA-Setup.exe from " + update_url + L"...");
+    flush_remote_report(false);
+
+    wchar_t curExe[MAX_PATH]{}, tmpDir[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, curExe, MAX_PATH);
+    GetTempPathW(MAX_PATH, tmpDir);
+    std::wstring newExe = std::wstring(tmpDir) + L"LenanoCUDA-Setup-update.exe";
+    std::wstring batPath = std::wstring(tmpDir) + L"lenano-self-update.cmd";
+
+    // Download new exe via curl.exe and verify PE header ("MZ")
+    std::wstring ps = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+        L"$ErrorActionPreference='Stop'; "
+        L"$dst='" + newExe + L"'; "
+        L"Remove-Item -Force -ErrorAction SilentlyContinue $dst; "
+        L"& curl.exe -fL --retry 5 -o $dst '" + update_url + L"'; "
+        L"$b=[IO.File]::ReadAllBytes($dst); "
+        L"if ($b.Length -lt 65536 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { throw 'Invalid EXE downloaded'; } "
+        L"Write-Host ('Downloaded updated LenanoCUDA-Setup.exe (' + $b.Length + ' bytes)')\"";
+
+    STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = ps;
+    DWORD exitCode = 1;
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 120000);
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    if (exitCode != 0 || !fs::exists(newExe)) {
+        post_log(L"[Remote] Self-update download failed. Staying on current version.");
+        g_remote_busy = false;
+        flush_remote_report(false);
+        return;
+    }
+
+    std::wstring dir, rep;
+    int varIdx = 0;
+    bool sh = true, vb = true, ln = true;
+    {
+        std::lock_guard lk(g.mu);
+        dir = g.install_dir;
+        rep = g.report_url;
+        varIdx = g.variant_idx;
+        sh = g.opt_shortcuts;
+        vb = g.opt_vibe;
+        ln = g.opt_launch_tray;
+    }
+
+    std::wstring args = L"--auto-start --dir \"" + dir + L"\" --variant " + std::to_wstring(varIdx);
+    if (!rep.empty()) args += L" --report-url \"" + rep + L"\"";
+    if (!sh) args += L" --no-shortcuts";
+    if (!vb) args += L" --no-vibe";
+    if (!ln) args += L" --no-launch";
+
+    // Write detached relaunch script that retries replacing current exe (or falls back to newExe) and restarts with --auto-start
+    {
+        std::ofstream f(batPath, std::ios::binary | std::ios::trunc);
+        f << "@echo off\r\n"
+          << "ping -n 2 127.0.0.1 >nul\r\n"
+          << "for /L %%i in (1,1,8) do (\r\n"
+          << "  move /y \"" << narrow(newExe) << "\" \"" << narrow(curExe) << "\" >nul 2>&1\r\n"
+          << "  if not exist \"" << narrow(newExe) << "\" goto run_cur\r\n"
+          << "  ping -n 2 127.0.0.1 >nul\r\n"
+          << ")\r\n"
+          << "start \"\" \"" << narrow(newExe) << "\" " << narrow(args) << "\r\n"
+          << "goto done\r\n"
+          << ":run_cur\r\n"
+          << "start \"\" \"" << narrow(curExe) << "\" " << narrow(args) << "\r\n"
+          << ":done\r\n"
+          << "del \"%~f0\" >nul 2>&1\r\n";
+    }
+
+    post_log(L"[Remote] Relaunching updated LenanoCUDA-Setup.exe with --auto-start...");
+    flush_remote_report(false);
+
+    // Detach relauncher outside our Job object so closing this window won't kill it
+    std::wstring batCmd = L"cmd.exe /c \"" + batPath + L"\"";
+    STARTUPINFOW si2{}; si2.cb = sizeof(si2); si2.dwFlags = STARTF_USESHOWWINDOW; si2.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi2{};
+    if (CreateProcessW(nullptr, batCmd.data(), nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS,
+                       nullptr, nullptr, &si2, &pi2)) {
+        CloseHandle(pi2.hThread);
+        CloseHandle(pi2.hProcess);
+        PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+    } else if (CreateProcessW(nullptr, batCmd.data(), nullptr, nullptr, FALSE,
+                              CREATE_NO_WINDOW | DETACHED_PROCESS,
+                              nullptr, nullptr, &si2, &pi2)) {
+        CloseHandle(pi2.hThread);
+        CloseHandle(pi2.hProcess);
+        PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+    } else {
+        post_log(L"[Remote] Failed to spawn relauncher.");
+        g_remote_busy = false;
+    }
 }
 
 std::wstring widen(const std::string & s) {
@@ -533,30 +700,28 @@ void run_installation_worker() {
         std::ofstream trunc(g_setup_log_file, std::ios::binary | std::ios::trunc);
         g.full_log_utf8.clear();
         g.pending_remote_lines.clear();
+        g.installing = true;
     }
     flush_remote_report(true);
-    g_reporter_run = true;
-    if (g_reporter.joinable()) g_reporter.join();
-    g_reporter = std::thread([] {
-        while (g_reporter_run.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            flush_remote_report(false);
-        }
-        flush_remote_report(false);
-    });
 
-    // Step 1: Fetch / refresh repository files (preserves toolchain/, models/, build/, third_party/)
+    // Step 1: Fetch / refresh repository files using robocopy /E (never nests folders in PS 5.1, preserves toolchain/models/build/third_party)
     set_progress(0, 0.04, L"Syncing Lenano CUDA repository...", dir);
     if (!fs::exists(fs::path(dir) / L".git")) {
         post_log(L"[Setup] Downloading latest Lenano CUDA scripts & sources from GitHub...");
         std::wstring ps = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
             L"$ErrorActionPreference='Stop'; "
+            L"$dst='" + dir + L"'; "
+            L"foreach ($d in @('scripts','patches','src','include','apps','web','windows-tray','installer','tools')) { "
+            L"  $nest=Join-Path $dst ($d+'\\'+$d); "
+            L"  if (Test-Path $nest) { Remove-Item -Recurse -Force $nest -ErrorAction SilentlyContinue } "
+            L"}; "
             L"$z=Join-Path $env:TEMP 'lenano-cuda-main.zip'; "
             L"& curl.exe -fL --retry 5 -o $z 'https://github.com/Padino/lenano-cuda/archive/refs/heads/main.zip'; "
             L"$t=Join-Path $env:TEMP ('lenano-ext-'+(Get-Random)); "
             L"Expand-Archive -Path $z -DestinationPath $t -Force; "
             L"$in=Get-ChildItem $t -Directory | Select-Object -First 1; "
-            L"Copy-Item (Join-Path $in.FullName '*') '" + dir + L"' -Recurse -Force; "
+            L"& robocopy.exe $in.FullName $dst /E /NFL /NDL /NJH /NJS /NP | Out-Null; "
+            L"if ($LASTEXITCODE -ge 8) { throw ('robocopy sync failed with code '+$LASTEXITCODE) }; "
             L"Remove-Item -Recurse -Force $t,$z -ErrorAction SilentlyContinue; "
             L"Write-Host 'Repository synced successfully.'\"";
         int rc = run_streamed(ps, L"", [](const std::string & ln) {
@@ -564,10 +729,10 @@ void run_installation_worker() {
         });
         if (rc != 0) {
             std::lock_guard lk(g.mu);
-            g.finished = true; g.success = false;
+            g.installing = false; g.finished = true; g.success = false;
             g.cancelled = g_cancel.load();
             g.error_summary = g_cancel.load() ? L"Installation cancelled." : L"Failed to download Lenano CUDA repository.";
-            g_reporter_run = false;
+            flush_remote_report(false);
             PostMessageW(g_hwnd, WM_WIZ_DONE, 0, 0);
             return;
         }
@@ -593,11 +758,13 @@ void run_installation_worker() {
             set_progress(1, sub, L"Preparing build toolchain (MSVC, Win11 SDK, CUDA 12.8.1)...", widen(ln));
         });
         if (rc != 0) {
-            std::lock_guard lk(g.mu);
-            g.finished = true; g.success = false;
-            g.cancelled = g_cancel.load();
-            g.error_summary = g_cancel.load() ? L"Installation cancelled." : L"Toolchain bootstrap failed. Check the log above.";
-            g_reporter_run = false;
+            {
+                std::lock_guard lk(g.mu);
+                g.installing = false; g.finished = true; g.success = false;
+                g.cancelled = g_cancel.load();
+                g.error_summary = g_cancel.load() ? L"Installation cancelled." : L"Toolchain bootstrap failed. Check the log above.";
+            }
+            flush_remote_report(false);
             PostMessageW(g_hwnd, WM_WIZ_DONE, 0, 0);
             return;
         }
@@ -622,11 +789,13 @@ void run_installation_worker() {
             }
         });
         if (rc != 0) {
-            std::lock_guard lk(g.mu);
-            g.finished = true; g.success = false;
-            g.cancelled = g_cancel.load();
-            g.error_summary = g_cancel.load() ? L"Installation cancelled." : L"CUDA compilation failed. Check the log above.";
-            g_reporter_run = false;
+            {
+                std::lock_guard lk(g.mu);
+                g.installing = false; g.finished = true; g.success = false;
+                g.cancelled = g_cancel.load();
+                g.error_summary = g_cancel.load() ? L"Installation cancelled." : L"CUDA compilation failed. Check the log above.";
+            }
+            flush_remote_report(false);
             PostMessageW(g_hwnd, WM_WIZ_DONE, 0, 0);
             return;
         }
@@ -651,10 +820,13 @@ void run_installation_worker() {
             }
         });
         if (rc != 0) {
-            std::lock_guard lk(g.mu);
-            g.finished = true; g.success = false;
-            g.cancelled = g_cancel.load();
-            g.error_summary = g_cancel.load() ? L"Installation cancelled." : L"Model download failed. Re-run setup to resume.";
+            {
+                std::lock_guard lk(g.mu);
+                g.installing = false; g.finished = true; g.success = false;
+                g.cancelled = g_cancel.load();
+                g.error_summary = g_cancel.load() ? L"Installation cancelled." : L"Model download failed. Re-run setup to resume.";
+            }
+            flush_remote_report(false);
             PostMessageW(g_hwnd, WM_WIZ_DONE, 0, 0);
             return;
         }
@@ -686,11 +858,11 @@ void run_installation_worker() {
     set_progress(5, 1.0, L"Lenano CUDA installed successfully!", L"Ready to launch");
     {
         std::lock_guard lk(g.mu);
+        g.installing = false;
         g.finished = true;
         g.success = true;
         g.page = Page::Complete;
     }
-    g_reporter_run = false;
     flush_remote_report(false);
     PostMessageW(g_hwnd, WM_WIZ_DONE, 0, 0);
 }
@@ -965,9 +1137,10 @@ void paint_wizard(HWND hwnd) {
             draw_button(gr, RectF(cx, kH - 58, 120, 34), st.copied_log ? L"Copied!" : L"Copy Full Log", "copy_log", false);
             draw_button(gr, RectF(cx + cw - 110, kH - 58, 110, 34), L"Cancel", "cancel_install", false);
         } else {
-            draw_button(gr, RectF(cx, kH - 58, 110, 34), L"<  Options", "back_options", false);
-            draw_button(gr, RectF(cx + 120, kH - 58, 120, 34), st.copied_log ? L"Copied!" : L"Copy Full Log", "copy_log", false);
-            draw_button(gr, RectF(cx + cw - 110, kH - 58, 110, 34), L"Close", "close", true);
+            draw_button(gr, RectF(cx, kH - 58, 100, 34), L"<  Options", "back_options", false);
+            draw_button(gr, RectF(cx + 108, kH - 58, 116, 34), st.copied_log ? L"Copied!" : L"Copy Full Log", "copy_log", false);
+            draw_button(gr, RectF(cx + cw - 224, kH - 58, 116, 34), L"Retry Install", "retry_install", true);
+            draw_button(gr, RectF(cx + cw - 100, kH - 58, 100, 34), L"Close", "close", false);
         }
     }
     else if (st.page == Page::Complete) {
@@ -1028,6 +1201,34 @@ void launch_tray_app() {
     }
 }
 
+void trigger_install_start(bool from_controls) {
+    if (from_controls) {
+        wchar_t buf[MAX_PATH]{}, rbuf[512]{};
+        GetWindowTextW(g_edit_dir, buf, MAX_PATH);
+        GetWindowTextW(g_edit_report, rbuf, 512);
+        std::lock_guard lk(g.mu);
+        if (wcslen(buf) > 0) g.install_dir = buf;
+        g.report_url = rbuf;
+    }
+    {
+        std::lock_guard lk(g.mu);
+        g.page = Page::Installing;
+        g.installing = true;
+        g.finished = false;
+        g.success = false;
+        g.cancelled = false;
+        g.error_summary.clear();
+        g.progress = 0.02;
+    }
+    SetWindowTextW(g_edit_log, L"");
+    update_child_controls();
+    g_cancel = false;
+    g_remote_busy = false;
+    if (g_worker.joinable()) g_worker.join();
+    g_worker = std::thread(run_installation_worker);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
 void handle_click(const std::string & id) {
     if (id == "close") {
         DestroyWindow(g_hwnd);
@@ -1052,25 +1253,9 @@ void handle_click(const std::string & id) {
     } else if (id == "chk_launch") {
         std::lock_guard lk(g.mu); g.opt_launch_tray = !g.opt_launch_tray;
     } else if (id == "start_install") {
-        wchar_t buf[MAX_PATH]{}, rbuf[512]{};
-        GetWindowTextW(g_edit_dir, buf, MAX_PATH);
-        GetWindowTextW(g_edit_report, rbuf, 512);
-        {
-            std::lock_guard lk(g.mu);
-            if (wcslen(buf) > 0) g.install_dir = buf;
-            g.report_url = rbuf;
-            g.page = Page::Installing;
-            g.finished = false;
-            g.success = false;
-            g.cancelled = false;
-            g.error_summary.clear();
-            g.progress = 0.02;
-        }
-        SetWindowTextW(g_edit_log, L"");
-        update_child_controls();
-        g_cancel = false;
-        if (g_worker.joinable()) g_worker.join();
-        g_worker = std::thread(run_installation_worker);
+        trigger_install_start(true);
+    } else if (id == "retry_install") {
+        trigger_install_start(false);
     } else if (id == "copy_log") {
         std::wstring full;
         { std::lock_guard lk(g.mu); full = widen(g.full_log_utf8); g.copied_log = true; }
@@ -1134,12 +1319,36 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_WIZ_DONE: {
-        g_reporter_run = false;
         update_child_controls();
         InvalidateRect(hwnd, nullptr, FALSE);
         bool autoLaunch = false;
         { std::lock_guard lk(g.mu); autoLaunch = g.success && g.opt_launch_tray; }
         if (autoLaunch) launch_tray_app();
+        return 0;
+    }
+    case WM_WIZ_REMOTE: {
+        if (wp == 1) {
+            // Remote retry command: cancel current run if any, sync latest GitHub scripts, and re-run!
+            bool wasRunning = false;
+            { std::lock_guard lk(g.mu); wasRunning = g.installing; }
+            if (wasRunning) g_cancel = true;
+            std::thread([] {
+                if (g_worker.joinable()) g_worker.join();
+                PostMessageW(g_hwnd, WM_WIZ_REMOTE, 3, 0);
+            }).detach();
+        } else if (wp == 3) {
+            trigger_install_start(false);
+        } else if (wp == 2) {
+            // Remote self-update command: download latest LenanoCUDA-Setup.exe and relaunch with --auto-start!
+            g_cancel = true;
+            std::wstring uurl;
+            { std::lock_guard lk(g.mu); uurl = g_pending_update_url; g.page = Page::Installing; }
+            update_child_controls();
+            std::thread([uurl] {
+                if (g_worker.joinable()) g_worker.join();
+                perform_self_update_and_relaunch(uurl);
+            }).detach();
+        }
         return 0;
     }
     case WM_MOUSEMOVE: {
@@ -1169,7 +1378,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DESTROY:
         g_cancel = true;
-        g_reporter_run = false;
+        g_app_alive = false;
         if (g_worker.joinable()) g_worker.join();
         if (g_reporter.joinable()) g_reporter.join();
         if (g_job) CloseHandle(g_job);
@@ -1236,15 +1445,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     const int cx = kSideW + 28;
     const int cw = kW - cx - 28;
 
-    // Capture hostname & optional --report-url / LENANO_REPORT_URL
+    // Capture hostname & optional CLI flags (--report-url, --dir, --variant, --auto-start)
     wchar_t comp[128]{}; DWORD csz = 128;
     if (GetComputerNameW(comp, &csz)) g.host_name = comp;
     else g.host_name = L"windows-pc";
     if (wchar_t * envUrl = _wgetenv(L"LENANO_REPORT_URL")) g.report_url = envUrl;
     int argc = 0;
     LPWSTR * argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    for (int i = 1; i + 1 < argc; i++) {
-        if (wcscmp(argv[i], L"--report-url") == 0) g.report_url = argv[i + 1];
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], L"--report-url") == 0 && i + 1 < argc) g.report_url = argv[++i];
+        else if (wcscmp(argv[i], L"--dir") == 0 && i + 1 < argc) g.install_dir = argv[++i];
+        else if (wcscmp(argv[i], L"--variant") == 0 && i + 1 < argc) g.variant_idx = std::clamp(_wtoi(argv[++i]), 0, 3);
+        else if (wcscmp(argv[i], L"--auto-start") == 0) g.auto_start = true;
+        else if (wcscmp(argv[i], L"--no-shortcuts") == 0) g.opt_shortcuts = false;
+        else if (wcscmp(argv[i], L"--no-vibe") == 0) g.opt_vibe = false;
+        else if (wcscmp(argv[i], L"--no-launch") == 0) g.opt_launch_tray = false;
     }
     if (argv) LocalFree(argv);
 
@@ -1270,7 +1485,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
 
-    std::thread(probe_system).detach();
+    // Persistent remote monitor & command loop (runs whenever report_url is set, even after failure)
+    g_reporter = std::thread([] {
+        while (g_app_alive.load()) {
+            bool busy = false;
+            { std::lock_guard lk(g.mu); busy = g.installing; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(busy ? 500 : 2200));
+            if (!g_app_alive.load()) break;
+            flush_remote_report(false);
+        }
+    });
+
+    std::thread([] {
+        probe_system();
+        bool doAuto = false;
+        { std::lock_guard lk(g.mu); doAuto = g.auto_start; }
+        if (doAuto && g_hwnd) {
+            PostMessageW(g_hwnd, WM_WIZ_REMOTE, 3, 0);
+        }
+    }).detach();
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
