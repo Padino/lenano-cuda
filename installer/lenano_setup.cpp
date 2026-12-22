@@ -418,10 +418,10 @@ void run_installation_worker() {
     std::error_code ec;
     fs::create_directories(dir, ec);
 
-    // Step 1: Fetch repository if CMakeLists.txt not already in target dir
-    set_progress(0, 0.04, L"Fetching Lenano CUDA repository...", dir);
-    if (!fs::exists(fs::path(dir) / L"CMakeLists.txt")) {
-        post_log(L"[Setup] Downloading Lenano CUDA repository from GitHub...");
+    // Step 1: Fetch / refresh repository files (preserves toolchain/, models/, build/, third_party/)
+    set_progress(0, 0.04, L"Syncing Lenano CUDA repository...", dir);
+    if (!fs::exists(fs::path(dir) / L".git")) {
+        post_log(L"[Setup] Downloading latest Lenano CUDA scripts & sources from GitHub...");
         std::wstring ps = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
             L"$ErrorActionPreference='Stop'; "
             L"$z=Join-Path $env:TEMP 'lenano-cuda-main.zip'; "
@@ -431,7 +431,7 @@ void run_installation_worker() {
             L"$in=Get-ChildItem $t -Directory | Select-Object -First 1; "
             L"Copy-Item (Join-Path $in.FullName '*') '" + dir + L"' -Recurse -Force; "
             L"Remove-Item -Recurse -Force $t,$z -ErrorAction SilentlyContinue; "
-            L"Write-Host 'Repository extracted successfully.'\"";
+            L"Write-Host 'Repository synced successfully.'\"";
         int rc = run_streamed(ps, L"", [](const std::string & ln) {
             post_log(widen(ln));
         });
@@ -444,7 +444,7 @@ void run_installation_worker() {
             return;
         }
     } else {
-        post_log(L"[Setup] Using existing Lenano CUDA repository at " + dir);
+        post_log(L"[Setup] Using existing Git checkout at " + dir);
     }
 
     // Step 2: Bootstrap portable toolchain (Git, CMake, Ninja, MSVC 14.42 + Win11 SDK, CUDA 12.8.1)

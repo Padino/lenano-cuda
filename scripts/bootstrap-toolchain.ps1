@@ -183,24 +183,29 @@ if (-not $Force -and ((Test-Path -LiteralPath $msvcVcvars) -or (Test-Path -Liter
         "microsoft.vc.$targetMsvcVer.crt.x64.onecore.desktop.base"
     )
 
-    if (Test-Path $msvcDir) { Remove-Item -Recurse -Force $msvcDir }
-    New-Item -ItemType Directory -Force -Path $msvcDir | Out-Null
+    $existingCl = Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "cl.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($existingCl -and -not $Force) {
+        Write-Host "  Reusing already-extracted portable MSVC compiler at $($existingCl.FullName)"
+    } else {
+        if (Test-Path $msvcDir) { Remove-Item -Recurse -Force $msvcDir }
+        New-Item -ItemType Directory -Force -Path $msvcDir | Out-Null
 
-    foreach ($pkgId in $msvcPkgs) {
-        $p = $pkgMap[$pkgId]
-        if (-not $p) { continue }
-        foreach ($pl in $p.payloads) {
-            $vsixPath = Join-Path $TmpRoot ("vsix\" + ($pkgId -replace '[^a-zA-Z0-9._-]', '_') + ".vsix")
-            Write-Host "  Fetching $pkgId..."
-            Download-File $pl.url $vsixPath $pl.sha256
-            $extDir = Join-Path $TmpRoot "vsix-ext"
-            if (Test-Path $extDir) { Remove-Item -Recurse -Force $extDir }
-            Extract-Zip $vsixPath $extDir
-            $contentsVc = Join-Path $extDir "Contents\VC"
-            if (Test-Path $contentsVc) {
-                Copy-Item -Path $contentsVc -Destination $msvcDir -Recurse -Force
+        foreach ($pkgId in $msvcPkgs) {
+            $p = $pkgMap[$pkgId]
+            if (-not $p) { continue }
+            foreach ($pl in $p.payloads) {
+                $vsixPath = Join-Path $TmpRoot ("vsix\" + ($pkgId -replace '[^a-zA-Z0-9._-]', '_') + ".vsix")
+                Write-Host "  Fetching $pkgId..."
+                Download-File $pl.url $vsixPath $pl.sha256
+                $extDir = Join-Path $TmpRoot "vsix-ext"
+                if (Test-Path $extDir) { Remove-Item -Recurse -Force $extDir }
+                Extract-Zip $vsixPath $extDir
+                $contentsVc = Join-Path $extDir "Contents\VC"
+                if (Test-Path $contentsVc) {
+                    Copy-Item -Path $contentsVc -Destination $msvcDir -Recurse -Force
+                }
+                Remove-Item -Recurse -Force $extDir, $vsixPath -ErrorAction SilentlyContinue
             }
-            Remove-Item -Recurse -Force $extDir, $vsixPath -ErrorAction SilentlyContinue
         }
     }
 
@@ -258,22 +263,34 @@ if (-not $Force -and ((Test-Path -LiteralPath $msvcVcvars) -or (Test-Path -Liter
 
             $rawBytes = [IO.File]::ReadAllBytes($dst)
             $ascii = [Text.Encoding]::ASCII.GetString($rawBytes)
-            foreach ($m in [regex]::Matches($ascii, '[A-Za-z0-9_.-]+\.cab')) {
+            # MSI string pools concatenate 32-hex CAB names back-to-back without null terminators
+            foreach ($m in [regex]::Matches($ascii, '[0-9a-fA-F]{32}\.cab')) {
                 $null = $neededCabs.Add(("Installers\" + $m.Value).ToLower())
             }
         }
 
+        if ($neededCabs.Count -eq 0) { throw "Failed to parse required CAB files from Windows SDK MSIs." }
+        $cabIdx = 0
+        $cabTotal = $neededCabs.Count
+        Write-Host "  Downloading $cabTotal Windows 11 SDK CAB archives..."
         foreach ($cabKey in $neededCabs) {
             $pl = $payloadByName[$cabKey]
             if (-not $pl) { continue }
-            $dst = Join-Path $sdkTmp (Split-Path -Leaf $cabKey)
+            $cabIdx++
+            $cabFile = Split-Path -Leaf $cabKey
+            Write-Host "  Fetching SDK CAB ($cabIdx/$cabTotal): $cabFile..."
+            $dst = Join-Path $sdkTmp $cabFile
             Download-File $pl.url $dst $pl.sha256
         }
 
         foreach ($msi in $downloadedMsis) {
             Write-Host "  Unpacking $(Split-Path -Leaf $msi)..."
-            $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/a", "`"$msi`"", "/qn", "TARGETDIR=`"$kitsDir`"") -Wait -PassThru -NoNewWindow
-            if ($proc.ExitCode -ne 0) { throw "msiexec unpack failed ($($proc.ExitCode)) for $msi" }
+            $msiLog = Join-Path $sdkTmp ((Split-Path -Leaf $msi) + ".log")
+            $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/a", "`"$msi`"", "/qn", "/l*v", "`"$msiLog`"", "TARGETDIR=`"$kitsDir`"") -Wait -PassThru -NoNewWindow
+            if ($proc.ExitCode -ne 0) {
+                $tail = if (Test-Path $msiLog) { (Get-Content $msiLog -Tail 15) -join "`n" } else { "" }
+                throw "msiexec unpack failed ($($proc.ExitCode)) for $msi`n$tail"
+            }
         }
         Remove-Item -Recurse -Force $sdkTmp -ErrorAction SilentlyContinue
 
