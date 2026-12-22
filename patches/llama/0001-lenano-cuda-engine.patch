@@ -1,0 +1,385 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 478a4bc..439248c 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1,3 +1,4 @@
++#include "lenano/bridge.h"
+ #include "speculative.h"
+ 
+ #include "common.h"
+@@ -2412,7 +2413,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if (std::min(params.n_max, dp.n_max) <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 019f414..af1885e 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2445,11 +2445,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                     return ec;
+                 }
+ 
+-                // TODO: pass backend to the callback, then the user can decide if they want to synchronize
+-                ggml_backend_synchronize(split_backend);
++                if (need) {
++                    // TODO: pass backend to the callback, then the user can decide if they want to synchronize
++                    ggml_backend_synchronize(split_backend);
+ 
+-                if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
+-                    break;
++                    if (!sched->callback_eval(t, false, sched->callback_eval_user_data)) {
++                        break;
++                    }
+                 }
+ 
+                 j0 = j1;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 1fca744..9c57dc2 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,3 +1,4 @@
++#include "lenano/bridge.h"
+ #include "ggml-cuda.h"
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+@@ -2915,6 +2916,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+ #endif // USE_CUDA_GRAPH
+ 
+ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
++    if (ln_enabled()) ln_pace();
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 45c5670..5d0f97e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,3 +1,4 @@
++#include "lenano/bridge.h"
+ #include "llama-context.h"
+ 
+ #include "ggml.h"
+@@ -1019,7 +1020,7 @@ void llama_context::sched_reserve() {
+     const int64_t t_start_us = ggml_time_us();
+ 
+     const uint32_t n_seqs = cparams.n_seq_max;
+-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
++    const uint32_t n_tokens = ln_enabled() ? std::min<uint32_t>(cparams.n_ubatch, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 6 : 256) : std::min(cparams.n_ctx, cparams.n_ubatch);
+ 
+     const size_t max_nodes = this->graph_max_nodes();
+ 
+@@ -2632,7 +2633,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     llama_memory_context_ptr mctx;
+ 
+     while (true) {
+-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
++        uint32_t rows = cparams.n_ubatch;
++        if (ln_enabled()) {
++            const auto end = balloc->seq_pos_max(0) + 1;
++            const uint32_t window = end <= 4096 ? 2048 : end <= 16384 ? 1024 : end <= 65536 ? 512 : 256;
++            rows = std::min(rows, window);
++        }
++        mctx = memory->init_batch(*balloc, rows, embd_all);
+         if (!mctx) {
+             return -2;
+         }
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 8f9279f..0c75721 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,3 +1,4 @@
++#include "lenano/bridge.h"
+ #include "llama-moe-cache.h"
+ 
+ #include "llama-ext.h"
+@@ -957,8 +958,12 @@ struct moe_cache_pins {
+         size_t ram_free;
+         size_t ram_total;
+         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
+-        const size_t margin = 4ull*1024*1024*1024;
++        const size_t margin = 3ull*1024*1024*1024;
+         size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
++        if (ln_enabled()) {
++            const size_t ln_pin = ln_pin_budget_bytes();
++            if (ln_pin > 0) budget = ln_pin;
++        }
+ #ifdef _WIN32
+         size_t n_dev = 0;
+         for (const auto & d : model.devices) {
+@@ -1641,6 +1646,29 @@ struct llama_moe_cache::impl {
+             init_dev((int32_t) ig, no_alloc);
+         }
+ 
++        if (!no_alloc && ln_enabled()) {
++            size_t total_arena = 0;
++            int total_slots = 0, total_layers = 0, n_exp = 512;
++            size_t exp_bytes = 0;
++            for (const device & d : devices) total_arena += d.buf_size;
++            for (const group & g : groups) {
++                total_slots += g.n_slots;
++                total_layers += (int) g.layers.size();
++                if (!g.ref.empty()) {
++                    n_exp = (int) g.ref[0]->ne[2];
++                    size_t eb = 0;
++                    for (const auto * t : g.ref) eb += t->nb[2];
++                    if (eb > exp_bytes) exp_bytes = eb;
++                }
++            }
++            size_t pinned_total = 0;
++            {
++                std::lock_guard<std::mutex> lock(moe_cache_pins::table().mutex);
++                pinned_total = moe_cache_pins::table().total_bytes;
++            }
++            ln_moe_init(total_arena, total_slots, total_layers, n_exp, exp_bytes, pinned_total, reader != nullptr, in_graph);
++        }
++
+         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
+         for (device & d : devices) {
+             if (d.buf) {
+@@ -2240,6 +2268,13 @@ struct llama_moe_cache::impl {
+         const size_t n_cpu = hp.n_cpu.exchange(0);
+         stats_small.misses += n_cpu;
+         stats_small.cpu    += n_cpu;
++        if (ln_enabled()) {
++            const uint64_t dh = counts[0] - g.dev.counts[0];
++            const uint64_t dm = counts[1] - g.dev.counts[1];
++            if (dh || dm || n_cpu) {
++                ln_moe_report(-1, dh, dm + n_cpu, n_cpu, dm * expert_bytes, 0, -1, 0.0, false);
++            }
++        }
+ 
+         g.dev.counts[0] = counts[0];
+         g.dev.counts[1] = counts[1];
+@@ -2489,6 +2524,8 @@ struct llama_moe_cache::impl {
+         const int32_t n_used = l.n_used;
+         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
+         const int64_t n_tokens = ggml_nelements(sel)/n_used;
++        const int64_t t_ln_start = ln_enabled() ? ggml_time_us() : 0;
++        const size_t dio_before = reader ? reader->bytes : 0;
+ 
+         ids.resize(ggml_nelements(sel));
+         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+@@ -2566,6 +2603,11 @@ struct llama_moe_cache::impl {
+         st.misses += fills.size() + cpu.size();
+         st.cpu    += cpu.size();
+         st.bytes  += bytes;
++        if (ln_enabled()) {
++            const double dt_ms = double(ggml_time_us() - t_ln_start) / 1000.0;
++            const uint64_t dio_delta = reader ? (reader->bytes - dio_before) : 0;
++            ln_moe_report(pil, n_hit, fills.size() + cpu.size(), cpu.size(), bytes, dio_delta, -1, dt_ms, n_tokens > 8);
++        }
+ 
+         // the next copy synchronizes the backend before it changes the slot map again
+         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 9734d25..e675f7e 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -1,3 +1,4 @@
++#include "lenano/bridge.h"
+ #include "models.h"
+ #include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+@@ -301,6 +302,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
+     auto * x = build_lora_mm(l.nextn.eh_proj, ggml_concat(ctx0, e, h, 0));
+     auto * cur = build_norm(x, l.attn_norm, nullptr, LLM_NORM_RMS, il);
+     auto * residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
++    if (ln_enabled() && n_outputs == 0) return residual;
+     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
+     auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
+     cur = ggml_add(ctx0, residual, build_moe(cur, routed, il));
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b24afae..421f263 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,3 +1,4 @@
++#include "lenano/bridge.h"
+ #include "server-context.h"
+ #include <atomic>
+ #include <thread>
+@@ -720,8 +721,17 @@ struct server_slot {
+         prompt.tokens.insert(spec_draft);
+     }
+ 
++    void report_lenano(bool done = false) const {
++        if (ln_enabled() && task && stats.t_start) {
++            ln_progress(task->params.res_type == TASK_RESPONSE_TYPE_OAI_RESP, stats.t_start,
++                stats.n_prompt_processed, task->n_tokens(), stats.n_prompt_cached, stats.n_gen, prompt.n_tokens(),
++                stats.t_prompt_ms(), stats.n_prompt_tps(), stats.n_gen_tps(), done);
++        }
++    }
++
+     void release() {
+         if (is_processing()) {
++            report_lenano(true);
+             GGML_ASSERT(task);
+ 
+             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
+@@ -2376,6 +2386,7 @@ private:
+             slot.sampled = LLAMA_TOKEN_NULL;
+             slot.i_batch = -1;
+             slot.stats.update_prompt_start();
++            slot.report_lenano();
+             slot.state = SLOT_STATE_GENERATING;
+             send_partial_response(slot, {}, false, true);
+         }
+@@ -2386,6 +2397,7 @@ private:
+                                                              queue_results, slot.task->id, slot.task->index);
+             slot.prompt_clear();
+             slot.stats.update_prompt_start();
++            slot.report_lenano();
+             slot.state      = SLOT_STATE_GENERATING;
+             slot.audio_wait = true;
+             send_partial_response(slot, {}, false, true);
+@@ -4177,7 +4189,7 @@ private:
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                const int n_draft_max = std::min(slot.get_n_draft_max(), ln_depth());
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -4352,6 +4364,7 @@ private:
+                     // TODO: maybe move branch to outside of this loop in the future
+                     if (slot.state == SLOT_STATE_STARTED) {
+                         slot.stats.update_prompt_start();
++                        slot.report_lenano();
+ 
+                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+ 
+@@ -4642,6 +4655,7 @@ private:
+                         metrics.add_prompt_cached(n_past);
+ 
+                         slot.prompt.tokens.keep_first(n_past);
++                        slot.report_lenano();
+ 
+                         // this is to signal the client that the request has started processing
+                         if (slot.task->params.stream) {
+@@ -5310,6 +5324,7 @@ private:
+             }
+ 
+             slot.stats.update_gen_last();
++            slot.report_lenano();
+ 
+             completion_token_output result;
+             result.tok          = id;
+@@ -5429,10 +5444,12 @@ private:
+             slot.spec_is_replay = false;
+ 
+             slot.stats.update_gen_last();
++            slot.report_lenano();
+ 
+             // update how many tokens out of those tested were accepted
+             slot.stats.n_draft_accepted += n_accepted;
+             slot.stats.n_draft_verif_steps += 1;
++            ln_verify(n_draft, n_accepted);
+ 
+             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
+             if (n_accepted_per_pos.empty()) {
+@@ -5464,6 +5481,7 @@ private:
+                 }
+ 
+                 slot.stats.n_gen += 1;
++                slot.report_lenano();
+ 
+                 if (!process_token(result, slot)) {
+                     slot.print_timings();
+@@ -5551,6 +5569,7 @@ private:
+             auto & slot = slots[t.id_slot];
+             if (slot.stats.is_set()) {
+                 slot.stats.n_prompt_processed++;
++                if ((slot.stats.n_prompt_processed % 128) == 0) slot.report_lenano();
+             }
+         }
+ 
+@@ -5564,11 +5583,16 @@ private:
+         // advance the prompt timing of the slots that had tokens in this batch
+         // note: a second pass, it must run after the sync to reflect the compute
+         const int64_t t_now = ggml_time_us();
++        int32_t last_reported_slot = -1;
+         for (int i = off; i < off + n_tokens; ++i) {
+             const auto & t = batch.tokens[i];
+             auto & slot = slots[t.id_slot];
+             if (t.is_prompt && slot.stats.is_set()) {
+                 slot.stats.set_prompt_last(t_now);
++                if (t.id_slot != last_reported_slot) {
++                    slot.report_lenano();
++                    last_reported_slot = t.id_slot;
++                }
+             }
+         }
+     }
+diff --git a/tools/server/server-http.cpp b/tools/server/server-http.cpp
+index 8d56dd2..322ca1b 100644
+--- a/tools/server/server-http.cpp
++++ b/tools/server/server-http.cpp
+@@ -1,3 +1,4 @@
++#include "lenano/http.hpp"
+ #include "common.h"
+ #include "http.h"
+ #include "server-http.h"
+@@ -421,7 +422,7 @@ bool server_http_context::init_listener(const common_params & params) {
+     const bool managed_by_router = std::getenv(SERVER_ENV_ROUTER_PORT) != nullptr;
+ 
+     // register server middlewares
+-    srv->set_pre_routing_handler([&params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
++    srv->set_pre_routing_handler([this, &params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
+         if (managed_by_router && (req.has_header("Origin") || req.has_header("Sec-Fetch-Site") || req.has_header("Sec-Fetch-Mode"))) {
+             SRV_WRN("rejected browser request on router child: %s %s\n", req.method.c_str(), req.path.c_str());
+             res.status = 403;
+@@ -479,6 +480,20 @@ bool server_http_context::init_listener(const common_params & params) {
+             );
+             return httplib::Server::HandlerResponse::Handled;
+         }
++        std::string key = req.get_header_value("Authorization");
++        if (key.empty()) key = req.get_header_value("X-Api-Key");
++        if (key.compare(0, 7, "Bearer ") == 0) key.erase(0, 7);
++        const bool api_ok = std::find(params.api_keys.begin(), params.api_keys.end(), key) != params.api_keys.end();
++        if (req.method == "POST" && (req.path == "/v1/governor" || req.path == "/v1/context")) {
++            return httplib::Server::HandlerResponse::Unhandled;
++        }
++        auto reply = lenano::route(req.method, req.path, req.body, key, api_ok || params.api_keys.empty(), is_ready.load());
++        if (reply.status) {
++            res.status = reply.status;
++            res.set_header("Cache-Control", "no-store");
++            res.set_content(reply.body, reply.type);
++            return httplib::Server::HandlerResponse::Handled;
++        }
+         if (!middleware_server_state(req, res)) {
+             return httplib::Server::HandlerResponse::Handled;
+         }
+@@ -488,6 +503,28 @@ bool server_http_context::init_listener(const common_params & params) {
+         return httplib::Server::HandlerResponse::Unhandled;
+     });
+ 
++    srv->Post("/v1/governor", [this, &params](const httplib::Request & req, httplib::Response & res) {
++        std::string key = req.get_header_value("Authorization");
++        if (key.empty()) key = req.get_header_value("X-Api-Key");
++        if (key.compare(0, 7, "Bearer ") == 0) key.erase(0, 7);
++        const bool api_ok = std::find(params.api_keys.begin(), params.api_keys.end(), key) != params.api_keys.end();
++        auto reply = lenano::route("POST", "/v1/governor", req.body, key, api_ok || params.api_keys.empty(), is_ready.load());
++        res.status = reply.status ? reply.status : 400;
++        res.set_header("Cache-Control", "no-store");
++        res.set_content(reply.body, reply.type);
++    });
++
++    srv->Post("/v1/context", [this, &params](const httplib::Request & req, httplib::Response & res) {
++        std::string key = req.get_header_value("Authorization");
++        if (key.empty()) key = req.get_header_value("X-Api-Key");
++        if (key.compare(0, 7, "Bearer ") == 0) key.erase(0, 7);
++        const bool api_ok = std::find(params.api_keys.begin(), params.api_keys.end(), key) != params.api_keys.end();
++        auto reply = lenano::route("POST", "/v1/context", req.body, key, api_ok || params.api_keys.empty(), is_ready.load());
++        res.status = reply.status ? reply.status : 400;
++        res.set_header("Cache-Control", "no-store");
++        res.set_content(reply.body, reply.type);
++    });
++
+     srv->new_task_queue = [this] {
+         return new server_http_task_queue(*pimpl->pool);
+     };

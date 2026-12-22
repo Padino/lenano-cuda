@@ -1,0 +1,17 @@
+diff --git a/conversion/nemochonk.py b/conversion/nemochonk.py
+index 53c9f67..2e0307a 100644
+--- a/conversion/nemochonk.py
++++ b/conversion/nemochonk.py
+@@ -87,6 +87,12 @@ class NemoChonkModel(TextModel):
+                 "quant_method": "fp8",
+                 "weight_block_size": [q["block_size_out"], q["block_size_in"]],
+             }
++        # Nano stores BF16 weights with scales for optional MXFP8 quantization.
++        for key in list(self.model_tensors):
++            if key.endswith(".qscale_weight"):
++                weight = self.model_tensors[key.removesuffix("qscale_weight") + "weight"]()
++                if weight.dtype == torch.bfloat16:
++                    del self.model_tensors[key]
+         block_ids = [bid for bid, block in enumerate(self.blocks) for _ in block]
+         tensors = {}
+         for name, load in self.model_tensors.items():
