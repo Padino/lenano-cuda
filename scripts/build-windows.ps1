@@ -181,20 +181,22 @@ echo [Lenano-Diag] nvcc failed! Building 15-line cl.exe spy to capture exact nvc
 for /f "delims=" %%C in ('where cl.exe') do set "REAL_CL=%%C"
 mkdir "%DIAGDIR%\spy" 2>nul
 (
-  echo #include ^<windows.h^>
   echo #include ^<stdio.h^>
+  echo #include ^<stdlib.h^>
   echo int main^(int argc, char **argv^) {
   echo   char logp[512]; snprintf^(logp, sizeof^(logp^), "%%s\\spy.log", getenv^("DIAGDIR"^)^);
   echo   FILE *f = fopen^(logp, "a"^);
   echo   if ^(f^) {
-  echo     fprintf^(f, "CMDLINE: %%s\n", GetCommandLineA^(^)^);
-  echo     for ^(int i=1; i^<argc; i++^) fprintf^(f, "  ARG[%%d]=%%s\n", i, argv[i]^);
+  echo     fprintf^(f, "ARGC=%%d\n", argc^);
+  echo     for ^(int i=0; i^<argc; i++^) fprintf^(f, "  ARG[%%d]=%%s\n", i, argv[i]^);
   echo     fflush^(f^);
   echo   }
   echo   const char *real_cl = getenv^("REAL_CL"^);
   echo   static char cmd[32768];
-  echo   int n = snprintf^(cmd, sizeof^(cmd^), "\"%%s\"", real_cl^);
+  echo   int n = snprintf^(cmd, sizeof^(cmd^), "\"\"%%s\"", real_cl^);
   echo   for ^(int i=1; i^<argc; i++^) n += snprintf^(cmd+n, sizeof^(cmd^)-n, " %%s", argv[i]^);
+  echo   n += snprintf^(cmd+n, sizeof^(cmd^)-n, "\""^);
+  echo   if ^(f^) { fprintf^(f, "RUN=%%s\n", cmd^); fflush^(f^); }
   echo   FILE *p = _popen^(cmd, "r"^);
   echo   char buf[4096];
   echo   size_t r;

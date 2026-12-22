@@ -171,7 +171,9 @@ if (-not $Force) {
         $hasCrt = (Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "vcruntime.h" -ErrorAction SilentlyContinue | Select-Object -First 1)
         $hasEnClui = (Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "clui.dll" -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq "1033" } | Select-Object -First 1)
         $hasRedist = (Get-ChildItem (Join-Path $msvcDir "VC\Redist") -Recurse -Filter "vcruntime140.dll" -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($hasRc -and $hasMt -and $hasCrt -and $hasEnClui -and $hasRedist -and ($vcvTxt -match 'WindowsSdkDir') -and ($vcvTxt -match 'VSLANG=1033')) {
+        $hasWinApiFam = (Get-ChildItem (Join-Path $msvcDir "WindowsKits") -Recurse -Filter "winapifamily.h" -ErrorAction SilentlyContinue | Select-Object -First 1) -or
+                        (Test-Path "C:\Program Files (x86)\Windows Kits\10\Include")
+        if ($hasRc -and $hasMt -and $hasCrt -and $hasEnClui -and $hasRedist -and $hasWinApiFam -and ($vcvTxt -match 'WindowsSdkDir') -and ($vcvTxt -match 'VSLANG=1033')) {
             $msvcVcvarsReady = $true
         }
     }
@@ -281,7 +283,9 @@ if ($msvcVcvarsReady) {
     foreach ($candKits in @((Join-Path $msvcDir "WindowsKits\Windows Kits\10"), "C:\Program Files (x86)\Windows Kits\10")) {
         if (Test-Path (Join-Path $candKits "Include")) {
             $foundVer = Get-ChildItem (Join-Path $candKits "Include") -Directory | Where-Object {
-                (Test-Path (Join-Path $_.FullName "um\windows.h")) -and (Test-Path (Join-Path $candKits "Lib\$($_.Name)\um\x64\kernel32.lib"))
+                (Test-Path (Join-Path $_.FullName "um\windows.h")) -and
+                (Test-Path (Join-Path $_.FullName "shared\winapifamily.h")) -and
+                (Test-Path (Join-Path $candKits "Lib\$($_.Name)\um\x64\kernel32.lib"))
             } | Sort-Object Name -Descending | Select-Object -First 1
             $hasTools = (Get-ChildItem (Join-Path $candKits "bin") -Recurse -Filter "rc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1) -and
                         (Get-ChildItem (Join-Path $candKits "bin") -Recurse -Filter "mt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1)
@@ -306,10 +310,19 @@ if ($msvcVcvarsReady) {
             "Installers\Windows SDK Desktop Headers x64-x86_en-us.msi",
             "Installers\Windows SDK Desktop Libs x64-x86_en-us.msi",
             "Installers\Windows SDK for Windows Store Apps Headers-x86_en-us.msi",
+            "Installers\Windows SDK for Windows Store Apps Headers OnecoreUap-x86_en-us.msi",
             "Installers\Windows SDK for Windows Store Apps Libs-x86_en-us.msi",
             "Installers\Windows SDK for Windows Store Apps Tools-x86_en-us.msi",
             "Installers\Windows SDK Desktop Tools x64-x86_en-us.msi"
         )
+        # If portable WindowsKits already has windows.h + rc.exe + mt.exe and only lacks winapifamily.h, unpack only the OnecoreUap headers MSI!
+        $existingPortableWinH = Get-ChildItem (Join-Path $msvcDir "WindowsKits") -Recurse -Filter "windows.h" -ErrorAction SilentlyContinue | Select-Object -First 1
+        $existingPortableRc = Get-ChildItem (Join-Path $msvcDir "WindowsKits") -Recurse -Filter "rc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+        $existingPortableWaf = Get-ChildItem (Join-Path $msvcDir "WindowsKits") -Recurse -Filter "winapifamily.h" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($existingPortableWinH -and $existingPortableRc -and -not $existingPortableWaf -and -not $Force) {
+            Write-Host "  Adding missing OnecoreUap shared headers (winapifamily.h / sdkddkver.h) to existing portable SDK..."
+            $msiNames = @("Installers\Windows SDK for Windows Store Apps Headers OnecoreUap-x86_en-us.msi")
+        }
 
         $payloadByName = @{}
         foreach ($pl in $sdkPkg.payloads) {
