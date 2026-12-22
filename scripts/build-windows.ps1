@@ -171,22 +171,38 @@ echo [Lenano-Diag] Testing nvcc -v --keep...
   echo int main^(^) { return 0; }
 ) > "%DIAGDIR%\t_cu.cu"
 "$nvcc" -v -allow-unsupported-compiler --keep --keep-dir "%DIAGDIR%" -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj"
-if errorlevel 1 (
-  echo [Lenano-Diag] nvcc smoke failed! Listing %DIAGDIR%:
-  dir /b "%DIAGDIR%"
-  for %%F in ("%DIAGDIR%\tmpxft*2.cpp") do (
-    echo [Lenano-Diag] Contents of %%F:
-    type "%%F"
-    echo [Lenano-Diag] Direct cl.exe /EP on %%F:
-    cl.exe /EP "%%F"
-    echo [Lenano-Diag] Direct cl.exe /EP exit=%errorlevel%
-  )
-  echo [Lenano-Diag] ENV PATH=%PATH%
-  echo [Lenano-Diag] ENV INCLUDE=%INCLUDE%
-  echo [Lenano-Diag] ENV LIB=%LIB%
-  echo [Lenano-Diag] ENV CL=%CL% _CL_=%_CL_%
-  exit /b 1
+if errorlevel 1 goto diag_fail
+goto diag_ok
+
+:diag_fail
+echo [Lenano-Diag] nvcc failed! Files in DIAGDIR:
+dir /b "%DIAGDIR%"
+for %%F in ("%DIAGDIR%\tmpxft*.cpp") do (
+  echo === FILE %%F ===
+  type "%%F"
+  echo === CL /E %%F ===
+  cl.exe /E "%%F"
+  echo === CL /E EXIT=!errorlevel! ===
 )
+echo === TRYING -ccbin ===
+for /f "delims=" %%C in ('where cl.exe') do set "CL_EXE=%%C"
+echo CL_EXE=%CL_EXE%
+"$nvcc" -v -ccbin "%CL_EXE%" -allow-unsupported-compiler -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj"
+echo === TRYING -ccbin EXIT=%errorlevel% ===
+echo === nvcc.profile ===
+type "$cudaPath\bin\nvcc.profile"
+echo === ENV ===
+set INCLUDE
+set LIB
+set VCToolsInstallDir
+set WindowsSdkDir
+set TEMP
+set TMP
+set CL
+set _CL_
+exit /b 1
+
+:diag_ok
 echo [Lenano-Diag] nvcc smoke PASSED!
 "$cmake" -S "$Root" -B "$BuildDir" $genArgs ^
   -DCMAKE_BUILD_TYPE=Release ^
