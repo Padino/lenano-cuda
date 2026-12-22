@@ -170,36 +170,36 @@ echo [Lenano-Diag] Testing nvcc -v --keep...
   echo __global__ void k^(^) {}
   echo int main^(^) { return 0; }
 ) > "%DIAGDIR%\t_cu.cu"
-"$nvcc" -v -allow-unsupported-compiler --keep --keep-dir "%DIAGDIR%" -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj"
-if errorlevel 1 goto diag_fail
-goto diag_ok
-
-:diag_fail
-echo [Lenano-Diag] nvcc failed! Files in DIAGDIR:
-dir /b "%DIAGDIR%"
-for %%F in ("%DIAGDIR%\tmpxft*.cpp") do (
-  echo === FILE %%F ===
-  type "%%F"
-  echo === CL /E %%F ===
-  cl.exe /E "%%F"
-  echo === CL /E EXIT=!errorlevel! ===
+echo [Lenano-Diag] Testing nvcc with --use-local-env...
+"$nvcc" --use-local-env -v -allow-unsupported-compiler -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj"
+if not errorlevel 1 (
+  echo [Lenano-Diag] nvcc --use-local-env PASSED!
+  set "NVCC_PREPEND_FLAGS=--use-local-env"
+  goto diag_ok
 )
-echo === TRYING -ccbin ===
-for /f "delims=" %%C in ('where cl.exe') do set "CL_EXE=%%C"
-echo CL_EXE=%CL_EXE%
-"$nvcc" -v -ccbin "%CL_EXE%" -allow-unsupported-compiler -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj"
-echo === TRYING -ccbin EXIT=%errorlevel% ===
-echo === nvcc.profile ===
-type "$cudaPath\bin\nvcc.profile"
-echo === ENV ===
-set INCLUDE
-set LIB
-set VCToolsInstallDir
-set WindowsSdkDir
-set TEMP
-set TMP
-set CL
-set _CL_
+echo [Lenano-Diag] nvcc --use-local-env failed! Dumping diagnostics...
+echo === Command Processor AutoRun ===
+reg query "HKCU\Software\Microsoft\Command Processor" 2>&1
+reg query "HKLM\Software\Microsoft\Command Processor" 2>&1
+echo === COMSPEC ===
+echo COMSPEC=%COMSPEC%
+echo === Direct cmd /c cl /E test ===
+(
+  echo #if defined^(_MSC_VER^)
+  echo __NV_MSC_VER _MSC_VER
+  echo #endif
+  echo #if defined^(_M_AMD64^)
+  echo __NV_X86_64__
+  echo #endif
+) > "%DIAGDIR%\probe.cpp"
+cmd.exe /c cl.exe /E "%DIAGDIR%\probe.cpp" > "%DIAGDIR%\probe.out" 2> "%DIAGDIR%\probe.err"
+echo cmd /c cl /E exit=%errorlevel%
+echo === probe.out ===
+type "%DIAGDIR%\probe.out"
+echo === probe.err ===
+type "%DIAGDIR%\probe.err"
+echo === nvcc --dryrun ===
+"$nvcc" --use-local-env --dryrun -allow-unsupported-compiler -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj" 2>&1
 exit /b 1
 
 :diag_ok
