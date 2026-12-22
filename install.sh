@@ -51,5 +51,30 @@ if [[ "$SKIP_MODEL" != "1" ]]; then
   curl -L -C - --retry 20 --retry-delay 5 -o "$MODEL_DIR/$FILE" "$URL"
 fi
 
+if [[ -d "$HOME/.vibe" ]] || command -v vibe >/dev/null 2>&1 || command -v vibe-acp >/dev/null 2>&1; then
+  mkdir -p "$HOME/.vibe"
+  VIBE_CFG="$HOME/.vibe/config.toml"
+  [[ -f "$VIBE_CFG" ]] && cp "$VIBE_CFG" "$VIBE_CFG.bak.$(date +%Y%m%d-%H%M%S)"
+  cat > "$VIBE_CFG" <<'EOF'
+active_model = "Mistral 5 Nano"
+enable_model_catalog = false
+enable_builtin_models = false
+enable_telemetry = false
+
+[[providers]]
+name = "lenano-cuda"
+api_base = "http://127.0.0.1:8080/v1"
+api_key_env_var = ""
+
+[[models]]
+name = "mistral-5-nano-iq3_xxs"
+provider = "lenano-cuda"
+alias = "Mistral 5 Nano"
+auto_compact_threshold = 52000
+thinking = "high"
+EOF
+  echo "[Lenano-CUDA] Connected Mistral Vibe -> $VIBE_CFG"
+fi
+
 echo "[Lenano-CUDA] Ready! Start with:"
 echo "  $ROOT/build/bin/lenano-cuda-server --host 127.0.0.1 --port 8080 -c 65536"

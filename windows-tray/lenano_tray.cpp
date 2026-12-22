@@ -404,6 +404,34 @@ void stop_server_sync() {
     g.server_pid = 0;
 }
 
+void sync_vibe_config(int ctx) {
+    wchar_t * prof = _wgetenv(L"USERPROFILE");
+    if (!prof || !*prof) return;
+    fs::path vibe_cfg = fs::path(prof) / L".vibe" / L"config.toml";
+    if (!fs::exists(vibe_cfg)) return;
+    int threshold = (ctx >= 262144) ? 200000 : ((ctx >= 131072) ? 104000 : 52000);
+    std::ifstream in(vibe_cfg, std::ios::binary);
+    if (!in) return;
+    std::string line, out;
+    bool changed = false;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string trimmed = line;
+        trimmed.erase(0, trimmed.find_first_not_of(" \t"));
+        if (trimmed.rfind("auto_compact_threshold", 0) == 0) {
+            out += "auto_compact_threshold = " + std::to_string(threshold) + "\n";
+            changed = true;
+        } else {
+            out += line + "\n";
+        }
+    }
+    in.close();
+    if (changed) {
+        std::ofstream fout(vibe_cfg, std::ios::binary | std::ios::trunc);
+        fout << out;
+    }
+}
+
 void start_server_sync(int ctx, const std::string & gov) {
     if (g_server_exe.empty() || !fs::exists(g_server_exe)) {
         std::lock_guard lk(g.mu);
@@ -469,7 +497,10 @@ void start_server_sync(int ctx, const std::string & gov) {
         if (g_hwnd) PostMessageW(g_hwnd, WM_REFRESH_UI, 0, 0);
         {
             std::lock_guard lk(g.mu);
-            if (g.phase == Phase::Ready) return;
+            if (g.phase == Phase::Ready) {
+                sync_vibe_config(ctx);
+                return;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(350));
     }

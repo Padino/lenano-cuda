@@ -14,6 +14,7 @@ Target hardware profiles:
 |---|---|
 | `install.ps1` / `install.sh` | One-command zero-prerequisite setup (supports `irm .../install.ps1 \| iex`; auto-downloads portable Git, CMake, Ninja, MSVC 14.42 + Windows 11 SDK, CUDA 12.8.1 without UAC, builds binaries, fetches model, installs tray shortcuts) |
 | `scripts/bootstrap-toolchain.ps1` | Standalone zero-UAC portable Windows toolchain bootstrapper (MinGit, CMake, Ninja, official Microsoft MSVC 14.42 + Win11 SDK, official NVIDIA CUDA 12.8.1) |
+| `scripts/configure-vibe.ps1` | Auto-detects Mistral Vibe Desktop/CLI and connects `Mistral 5 Nano` (`lenano-cuda` → `http://127.0.0.1:8080/v1`) in `%USERPROFILE%\.vibe\config.toml` (with backup) |
 | `CMakeLists.txt` | Builds `lenano-cuda-server` (Windows + Linux) and native Win32 `lenano-tray.exe` (Windows, zero .NET dependencies) |
 | `apps/lenano-cuda-server.cpp` | Auto-probing CUDA launcher: detects VRAM & free RAM, computes optimal `--moe-cache-mib` + WDDM-safe `--pin-ram-mib` + `--moe-cache-cpu-share`, handles live `/v1/context` self-restart |
 | `src/cuda/gpu_governor_cuda.cpp` | Dynamic `nvml.dll` / `libnvidia-ml.so.1` telemetry (GPU %, VRAM, Temp °C, Power W, **NVDEC video decoder %**, Win32 RAM/Pagefile Δ) + 20 Hz pacing governor (`auto`/`strict`/`off`) |

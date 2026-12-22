@@ -15,6 +15,7 @@
       6. Copies CUDA runtime DLLs alongside binaries for standalone execution.
       7. Downloads Mistral 5 Nano abliterated model (default: Xylolabs IQ3_XXS 3.41 bpw) with resume.
       8. Creates Desktop & Start Menu shortcuts and optionally launches Lenano CUDA Tray.
+      9. If Mistral Vibe Desktop/CLI is installed, automatically connects `Mistral 5 Nano` (`lenano-cuda`) in `%USERPROFILE%\.vibe\config.toml`.
 
 .EXAMPLE
     irm https://raw.githubusercontent.com/Padino/lenano-cuda/main/install.ps1 | iex
@@ -32,6 +33,7 @@ param(
     [switch]$SkipModel,
     [switch]$SkipBuild,
     [switch]$SkipShortcuts,
+    [switch]$SkipVibe,
     [switch]$LaunchTray
 )
 
@@ -61,6 +63,7 @@ if (-not $Root -or -not (Test-Path (Join-Path $Root "CMakeLists.txt"))) {
     if ($SkipModel) { $forward["SkipModel"] = $true }
     if ($SkipBuild) { $forward["SkipBuild"] = $true }
     if ($SkipShortcuts) { $forward["SkipShortcuts"] = $true }
+    if ($SkipVibe) { $forward["SkipVibe"] = $true }
     if ($LaunchTray) { $forward["LaunchTray"] = $true }
     & (Join-Path $targetDir "install.ps1") @forward
     return
@@ -106,6 +109,12 @@ if (-not $SkipModel) {
 if (-not $SkipShortcuts) {
     Write-Step "Creating Desktop & Start Menu shortcuts..."
     & (Join-Path $Root "scripts\install-tray-shortcut.ps1")
+}
+
+# 6. Auto-connect Mistral Vibe (Desktop / CLI) if installed
+if (-not $SkipVibe) {
+    Write-Step "Checking for Mistral Vibe installation..."
+    & (Join-Path $Root "scripts\configure-vibe.ps1")
 }
 
 Write-Step "Installation complete!"
