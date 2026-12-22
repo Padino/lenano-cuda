@@ -143,8 +143,24 @@ $msvcVcvars = Join-Path $msvcDir "VC\Auxiliary\Build\vcvars64.bat"
 $legacyVcvars = Join-Path $msvcLegacyDir "VC\Auxiliary\Build\vcvars64.bat"
 $sysVs = Find-SystemVS
 
-if (-not $Force -and ((Test-Path -LiteralPath $msvcVcvars) -or (Test-Path -LiteralPath $legacyVcvars) -or $sysVs)) {
-    Step "Compatible MSVC toolset already present."
+$msvcVcvarsReady = $false
+if (-not $Force) {
+    if ($sysVs -or (Test-Path -LiteralPath $legacyVcvars)) {
+        $msvcVcvarsReady = $true
+    } elseif (Test-Path -LiteralPath $msvcVcvars) {
+        $vcvTxt = Get-Content -LiteralPath $msvcVcvars -Raw
+        $hasRc = (Get-ChildItem (Join-Path $msvcDir "WindowsKits") -Recurse -Filter "rc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1) -or
+                 (Test-Path "C:\Program Files (x86)\Windows Kits\10\bin")
+        $hasMt = (Get-ChildItem (Join-Path $msvcDir "WindowsKits") -Recurse -Filter "mt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1) -or
+                 (Test-Path "C:\Program Files (x86)\Windows Kits\10\bin")
+        if ($hasRc -and $hasMt -and ($vcvTxt -match 'WindowsSdkDir')) {
+            $msvcVcvarsReady = $true
+        }
+    }
+}
+
+if ($msvcVcvarsReady) {
+    Step "Compatible MSVC toolset + Windows SDK (rc.exe & mt.exe) already present."
 } else {
     Step "Installing portable MSVC 14.42 + Windows 11 SDK (official Microsoft channel, zero UAC)..."
     $chan = Invoke-RestMethod -Uri "https://aka.ms/vs/17/release/channel"
@@ -237,6 +253,7 @@ if (-not $Force -and ((Test-Path -LiteralPath $msvcVcvars) -or (Test-Path -Liter
             "Installers\Windows SDK Desktop Libs x64-x86_en-us.msi",
             "Installers\Windows SDK for Windows Store Apps Headers-x86_en-us.msi",
             "Installers\Windows SDK for Windows Store Apps Libs-x86_en-us.msi",
+            "Installers\Windows SDK for Windows Store Apps Tools-x86_en-us.msi",
             "Installers\Windows SDK Desktop Tools x64-x86_en-us.msi"
         )
 
@@ -301,6 +318,22 @@ if (-not $Force -and ((Test-Path -LiteralPath $msvcVcvars) -or (Test-Path -Liter
         Write-Host "  Portable Windows SDK $sdkVer ready at $sdkRoot"
     }
 
+    # Locate exact directories containing rc.exe and mt.exe (prefer x64)
+    $sdkBinDirs = New-Object System.Collections.Generic.List[string]
+    $defaultBin64 = Join-Path $sdkRoot "bin\$sdkVer\x64"
+    if (Test-Path -LiteralPath $defaultBin64) { $sdkBinDirs.Add($defaultBin64) }
+    foreach ($tool in @("rc.exe", "mt.exe")) {
+        $hits = Get-ChildItem (Join-Path $sdkRoot "bin") -Recurse -Filter $tool -ErrorAction SilentlyContinue
+        $pick = ($hits | Where-Object { $_.DirectoryName -match '\\x64$' } | Sort-Object FullName -Descending | Select-Object -First 1)
+        if (-not $pick) { $pick = ($hits | Sort-Object FullName -Descending | Select-Object -First 1) }
+        if ($pick -and -not $sdkBinDirs.Contains($pick.DirectoryName)) {
+            $sdkBinDirs.Add($pick.DirectoryName)
+        }
+    }
+    $sdkBinPathStr = ($sdkBinDirs -join ";")
+    if (-not $sdkBinPathStr) { $sdkBinPathStr = "$sdkRoot\bin\$sdkVer\x64" }
+    Write-Host "  Windows SDK bin PATH: $sdkBinPathStr"
+
     # Resolve actual extracted VC toolset folder name (e.g. 14.42.34433)
     $vcToolDir = Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Directory | Sort-Object Name -Descending | Select-Object -First 1
     if (-not $vcToolDir) { throw "Extracted MSVC toolset directory missing under $msvcDir\VC\Tools\MSVC" }
@@ -314,7 +347,7 @@ if (-not $Force -and ((Test-Path -LiteralPath $msvcVcvars) -or (Test-Path -Liter
 set "VCToolsInstallDir=$msvcDir\VC\Tools\MSVC\$vcVer\"
 set "WindowsSdkDir=$sdkRoot\"
 set "WindowsSDKVersion=$sdkVer\"
-set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;%WindowsSdkDir%bin\$sdkVer\x64;%PATH%"
+set "PATH=%VCToolsInstallDir%bin\Hostx64\x64;$sdkBinPathStr;%PATH%"
 set "INCLUDE=%VCToolsInstallDir%include;%WindowsSdkDir%Include\$sdkVer\ucrt;%WindowsSdkDir%Include\$sdkVer\shared;%WindowsSdkDir%Include\$sdkVer\um;%WindowsSdkDir%Include\$sdkVer\winrt;%WindowsSdkDir%Include\$sdkVer\cppwinrt;%INCLUDE%"
 set "LIB=%VCToolsInstallDir%lib\x64;%WindowsSdkDir%Lib\$sdkVer\ucrt\x64;%WindowsSdkDir%Lib\$sdkVer\um\x64;%LIB%"
 "@

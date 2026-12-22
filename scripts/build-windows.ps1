@@ -126,12 +126,25 @@ $genArgs = if ($ninja) {
     ""
 }
 
+# Clear stale CMake cache if a previous TryCompile failed (e.g. CMAKE_MT-NOTFOUND)
+$cacheFile = Join-Path $BuildDir "CMakeCache.txt"
+if (Test-Path -LiteralPath $cacheFile) {
+    $cacheRaw = Get-Content -LiteralPath $cacheFile -Raw -ErrorAction SilentlyContinue
+    if ($cacheRaw -match 'CMAKE_MT:FILEPATH=CMAKE_MT-NOTFOUND' -or $cacheRaw -match 'CMAKE_RC_COMPILER:FILEPATH=CMAKE_RC_COMPILER-NOTFOUND') {
+        Write-Host "[Lenano-CUDA] Clearing stale CMakeCache.txt..."
+        Remove-Item -Force $cacheFile -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force (Join-Path $BuildDir "CMakeFiles") -ErrorAction SilentlyContinue
+    }
+}
+
 $cmd = @"
 @echo off
 call "$vcvars"
 if errorlevel 1 exit /b %errorlevel%
 set "CUDA_PATH=$cudaPath"
 set "PATH=$cudaPath\bin;%PATH%"
+where rc.exe
+where mt.exe
 "$cmake" -S "$Root" -B "$BuildDir" $genArgs ^
   -DCMAKE_BUILD_TYPE=Release ^
   "-DGIT_EXECUTABLE=$git" ^
