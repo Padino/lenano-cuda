@@ -137,6 +137,40 @@ if (Test-Path -LiteralPath $cacheFile) {
     }
 }
 
+$diagDir = Join-Path ([IO.Path]::GetTempPath()) "lenano-diag"
+New-Item -ItemType Directory -Force -Path (Join-Path $diagDir "spy") | Out-Null
+$spyCode = @'
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    char logp[512];
+    snprintf(logp, sizeof(logp), "%s\\spy.log", getenv("DIAGDIR"));
+    FILE *f = fopen(logp, "a");
+    if (f) {
+        fprintf(f, "ARGC=%d\n", argc);
+        for (int i = 0; i < argc; i++) fprintf(f, "  ARG[%d]=%s\n", i, argv[i]);
+        fflush(f);
+    }
+    const char *real_cl = getenv("REAL_CL");
+    static char cmd[32768];
+    int n = snprintf(cmd, sizeof(cmd), "\"\"%s\"", real_cl);
+    for (int i = 1; i < argc; i++) n += snprintf(cmd + n, sizeof(cmd) - n, " \"%s\"", argv[i]);
+    n += snprintf(cmd + n, sizeof(cmd) - n, "\"");
+    if (f) { fprintf(f, "RUN=%s\n", cmd); fflush(f); }
+    FILE *p = _popen(cmd, "r");
+    char buf[4096];
+    size_t r;
+    while (p && (r = fread(buf, 1, sizeof(buf), p)) > 0) {
+        fwrite(buf, 1, r, stdout);
+        if (f) fwrite(buf, 1, r, f);
+    }
+    int rc = p ? _pclose(p) : 99;
+    if (f) { fprintf(f, "\nEXIT=%d\n---\n", rc); fclose(f); }
+    return rc;
+}
+'@
+[IO.File]::WriteAllText((Join-Path $diagDir "spy.c"), $spyCode, [Text.Encoding]::ASCII)
+
 $cmd = @"
 @echo off
 call "$vcvars"
@@ -177,38 +211,8 @@ if not errorlevel 1 (
   set "NVCC_PREPEND_FLAGS=--use-local-env"
   goto diag_ok
 )
-echo [Lenano-Diag] nvcc failed! Building 15-line cl.exe spy to capture exact nvcc->cl invocation...
+echo [Lenano-Diag] nvcc failed! Building cl.exe spy to capture exact nvcc->cl invocation...
 for /f "delims=" %%C in ('where cl.exe') do set "REAL_CL=%%C"
-mkdir "%DIAGDIR%\spy" 2>nul
-(
-  echo #include ^<stdio.h^>
-  echo #include ^<stdlib.h^>
-  echo int main^(int argc, char **argv^) {
-  echo   char logp[512]; snprintf^(logp, sizeof^(logp^), "%%s\\spy.log", getenv^("DIAGDIR"^)^);
-  echo   FILE *f = fopen^(logp, "a"^);
-  echo   if ^(f^) {
-  echo     fprintf^(f, "ARGC=%%d\n", argc^);
-  echo     for ^(int i=0; i^<argc; i++^) fprintf^(f, "  ARG[%%d]=%%s\n", i, argv[i]^);
-  echo     fflush^(f^);
-  echo   }
-  echo   const char *real_cl = getenv^("REAL_CL"^);
-  echo   static char cmd[32768];
-  echo   int n = snprintf^(cmd, sizeof^(cmd^), "\"\"%%s\"", real_cl^);
-  echo   for ^(int i=1; i^<argc; i++^) n += snprintf^(cmd+n, sizeof^(cmd^)-n, " %%s", argv[i]^);
-  echo   n += snprintf^(cmd+n, sizeof^(cmd^)-n, "\""^);
-  echo   if ^(f^) { fprintf^(f, "RUN=%%s\n", cmd^); fflush^(f^); }
-  echo   FILE *p = _popen^(cmd, "r"^);
-  echo   char buf[4096];
-  echo   size_t r;
-  echo   while ^(p ^&^& ^(r = fread^(buf, 1, sizeof^(buf^), p^)^) ^> 0^) {
-  echo     fwrite^(buf, 1, r, stdout^);
-  echo     if ^(f^) fwrite^(buf, 1, r, f^);
-  echo   }
-  echo   int rc = p ? _pclose^(p^) : 99;
-  echo   if ^(f^) { fprintf^(f, "\nEXIT=%%d\n---\n", rc^); fclose^(f^); }
-  echo   return rc;
-  echo }
-) > "%DIAGDIR%\spy.c"
 del /f /q "%DIAGDIR%\spy.log" 2>nul
 cl.exe /nologo "%DIAGDIR%\spy.c" /Fe:"%DIAGDIR%\spy\cl.exe" /Fo:"%DIAGDIR%\spy.obj"
 "$nvcc" --use-local-env -ccbin "%DIAGDIR%\spy" -allow-unsupported-compiler -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj"
