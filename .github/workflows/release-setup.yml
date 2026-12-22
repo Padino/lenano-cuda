@@ -1,0 +1,50 @@
+name: Build & Release LenanoCUDA-Setup.exe
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'installer/**'
+      - '.github/workflows/release-setup.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-setup:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Shell
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile standalone LenanoCUDA-Setup.exe (static CRT, zero dependencies)
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /O2 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN ^
+            installer\lenano_setup.cpp ^
+            /Fe:LenanoCUDA-Setup.exe ^
+            /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib gdiplus.lib shell32.lib ole32.lib advapi32.lib dwmapi.lib comctl32.lib
+
+      - name: Smoke verify PE binary
+        shell: pwsh
+        run: |
+          Get-Item LenanoCUDA-Setup.exe | Format-Table Name, Length, LastWriteTime
+          if ((Get-Item LenanoCUDA-Setup.exe).Length -lt 50000) { throw "Unexpected binary size" }
+
+      - name: Publish to GitHub Release (latest)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $notes = 'Standalone zero-dependency Windows Setup Wizard (LenanoCUDA-Setup.exe) for Lenano CUDA (Mistral 5 Nano 95B-A7B). Auto-downloads portable MSVC 14.42 + Win11 SDK, CUDA 12.8.1, Git, CMake, Ninja (zero UAC), compiles lenano-cuda-server.exe + lenano-tray.exe, downloads the model, creates shortcuts, and connects Mistral Vibe if installed.'
+          gh release view v0.2.0 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create v0.2.0 LenanoCUDA-Setup.exe --title "Lenano CUDA v0.2.0 — Windows Setup Wizard" --notes $notes
+          } else {
+            gh release upload v0.2.0 LenanoCUDA-Setup.exe --clobber
+          }

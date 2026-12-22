@@ -19,13 +19,15 @@ Forked from [Lenano](https://github.com/Padino/Lenano) and engineered specifical
 
 ---
 
-## Quick Start (Windows — Zero Prerequisites!)
+## Quick Start (Windows — Single `.exe` Wizard or One-Liner, Zero Prerequisites!)
 
 Works on a completely fresh Windows 10/11 PC with **only an NVIDIA display driver installed** (no Visual Studio, no CUDA Toolkit, no Git, no CMake, no Ninja, no .NET, and **no UAC admin prompts** required):
 
+### Option 1 — Single-File GUI Setup Wizard (Recommended)
+Download and run **[`LenanoCUDA-Setup.exe`](https://github.com/Padino/lenano-cuda/releases/latest/download/LenanoCUDA-Setup.exe)** — a standalone native Windows wizard with hardware detection, progress bar, live build/download log, model selector, shortcut creation, and automatic Mistral Vibe connection.
+
+### Option 2 — PowerShell One-Liner
 ```powershell
-# One-liner from PowerShell (auto-downloads repo, MSVC 14.42 + Win11 SDK, CUDA 12.8.1,
-# Git, CMake, Ninja, compiles lenano-cuda-server + lenano-tray, downloads Mistral 5 Nano IQ3_XXS)
 irm https://raw.githubusercontent.com/Padino/lenano-cuda/main/install.ps1 | iex
 ```
 
