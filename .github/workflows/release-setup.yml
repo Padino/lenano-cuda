@@ -28,7 +28,7 @@ jobs:
           cl /nologo /std:c++20 /O2 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN ^
             installer\lenano_setup.cpp ^
             /Fe:LenanoCUDA-Setup.exe ^
-            /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib gdiplus.lib shell32.lib ole32.lib advapi32.lib dwmapi.lib comctl32.lib
+            /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib gdiplus.lib shell32.lib ole32.lib advapi32.lib dwmapi.lib comctl32.lib winhttp.lib
 
       - name: Smoke verify PE binary
         shell: pwsh

@@ -86,7 +86,7 @@ if(WIN32)
   set_target_properties(lenano-setup PROPERTIES OUTPUT_NAME "LenanoCUDA-Setup")
   target_compile_definitions(lenano-setup PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(lenano-setup PRIVATE
-    user32 gdi32 gdiplus shell32 ole32 advapi32 dwmapi comctl32
+    user32 gdi32 gdiplus shell32 ole32 advapi32 dwmapi comctl32 winhttp
   )
 else()
   target_link_libraries(lenano-cuda-server PRIVATE dl pthread)

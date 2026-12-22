@@ -23,6 +23,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <dwmapi.h>
+#include <winhttp.h>
 #include <objidl.h>
 #include <gdiplus.h>
 
@@ -59,6 +60,7 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "winhttp.lib")
 
 namespace fs = std::filesystem;
 using namespace Gdiplus;
@@ -73,8 +75,9 @@ constexpr UINT WM_WIZ_UPDATE = WM_APP + 10;
 constexpr UINT WM_WIZ_LOG    = WM_APP + 11;
 constexpr UINT WM_WIZ_DONE   = WM_APP + 12;
 
-constexpr int ID_EDIT_DIR   = 101;
-constexpr int ID_EDIT_LOG   = 102;
+constexpr int ID_EDIT_DIR    = 101;
+constexpr int ID_EDIT_LOG    = 102;
+constexpr int ID_EDIT_REPORT = 103;
 
 // Obsidian + Crimson Red palette (exact Lenano design language)
 const Color cInk(255, 19, 12, 14);
@@ -121,6 +124,8 @@ struct WizardState {
 
     // User options
     std::wstring install_dir;
+    std::wstring report_url;
+    std::wstring host_name;
     int variant_idx = 0; // 0=iq3_xxs, 1=apex_mini, 2=heretic_iq3, 3=skip
     bool opt_shortcuts = true;
     bool opt_vibe = true;
@@ -136,12 +141,16 @@ struct WizardState {
     bool cancelled = false;
     std::wstring error_summary;
     std::wstring vibe_status = L"Not detected";
+    bool copied_log = false;
+    std::vector<std::string> pending_remote_lines;
+    std::string full_log_utf8;
 };
 
 WizardState g;
 HWND g_hwnd = nullptr;
 HWND g_edit_dir = nullptr;
 HWND g_edit_log = nullptr;
+HWND g_edit_report = nullptr;
 HFONT g_font_ui = nullptr;
 HFONT g_font_mono = nullptr;
 HBRUSH g_br_slate = nullptr;
@@ -150,8 +159,98 @@ float g_dpi = 1.0f;
 std::vector<HitBox> g_hits;
 std::string g_hover;
 std::atomic<bool> g_cancel{false};
+std::atomic<bool> g_reporter_run{false};
 HANDLE g_job = nullptr;
 std::thread g_worker;
+std::thread g_reporter;
+fs::path g_setup_log_file;
+
+std::string narrow(const std::wstring & w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), int(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+std::string json_escape(const std::string & s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) { char b[8]; std::snprintf(b, sizeof(b), "\\u%04x", c); out += b; }
+        else out.push_back(char(c));
+    }
+    return out;
+}
+
+void http_post_json(const std::wstring & url, const std::string & body) {
+    if (url.empty()) return;
+    URL_COMPONENTSW uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256]{}, path[1024]{};
+    uc.lpszHostName = host; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath  = path; uc.dwUrlPathLength  = 1024;
+    if (!WinHttpCrackUrl(url.c_str(), DWORD(url.size()), 0, &uc)) return;
+
+    HINTERNET hSess = WinHttpOpen(L"LenanoSetup/0.2", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
+    if (!hSess) return;
+    WinHttpSetTimeouts(hSess, 800, 800, 1200, 1200);
+    HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+    if (hConn) {
+        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"POST", path[0] ? path : L"/api/report", nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        if (hReq) {
+            LPCWSTR hdr = L"Content-Type: application/json\r\n";
+            if (WinHttpSendRequest(hReq, hdr, -1L, const_cast<char *>(body.data()), DWORD(body.size()), DWORD(body.size()), 0)) {
+                WinHttpReceiveResponse(hReq, nullptr);
+            }
+            WinHttpCloseHandle(hReq);
+        }
+        WinHttpCloseHandle(hConn);
+    }
+    WinHttpCloseHandle(hSess);
+}
+
+void flush_remote_report(bool reset_log = false) {
+    std::wstring url;
+    std::string payload;
+    {
+        std::lock_guard lk(g.mu);
+        url = g.report_url;
+        if (url.empty()) return;
+        std::ostringstream os;
+        os << "{\"session_id\":\"" << json_escape(narrow(g.host_name))
+           << "\",\"host\":\"" << json_escape(narrow(g.host_name))
+           << "\",\"gpu\":\"" << json_escape(narrow(g.hw.gpu_name))
+           << "\",\"vram\":\"" << json_escape(narrow(g.hw.gpu_vram))
+           << "\",\"ram\":\"" << json_escape(narrow(g.hw.ram_info))
+           << "\",\"disk\":\"" << json_escape(narrow(g.hw.disk_info))
+           << "\",\"install_dir\":\"" << json_escape(narrow(g.install_dir))
+           << "\",\"stage\":\"" << json_escape(narrow(g.stage_title))
+           << "\",\"detail\":\"" << json_escape(narrow(g.stage_detail))
+           << "\",\"step\":" << g.active_step
+           << ",\"progress\":" << std::fixed << std::setprecision(4) << g.progress
+           << ",\"finished\":" << (g.finished ? "true" : "false")
+           << ",\"success\":" << (g.success ? "true" : "false")
+           << ",\"error\":\"" << json_escape(narrow(g.error_summary))
+           << "\",\"vibe\":\"" << json_escape(narrow(g.vibe_status))
+           << "\",\"reset_log\":" << (reset_log ? "true" : "false")
+           << ",\"lines\":[";
+        for (size_t i = 0; i < g.pending_remote_lines.size(); i++) {
+            if (i) os << ',';
+            os << '"' << json_escape(g.pending_remote_lines[i]) << '"';
+        }
+        os << "]}";
+        g.pending_remote_lines.clear();
+        payload = os.str();
+    }
+    http_post_json(url, payload);
+}
 
 std::wstring widen(const std::string & s) {
     if (s.empty()) return {};
@@ -312,6 +411,16 @@ void probe_system() {
 }
 
 void post_log(const std::wstring & line) {
+    std::string u8 = narrow(line);
+    {
+        std::lock_guard lk(g.mu);
+        g.full_log_utf8 += u8 + "\r\n";
+        g.pending_remote_lines.push_back(u8);
+        if (!g_setup_log_file.empty()) {
+            std::ofstream lf(g_setup_log_file, std::ios::binary | std::ios::app);
+            if (lf) lf << u8 << "\n";
+        }
+    }
     if (!g_hwnd) return;
     auto * copy = new std::wstring(line);
     PostMessageW(g_hwnd, WM_WIZ_LOG, 0, reinterpret_cast<LPARAM>(copy));
@@ -417,6 +526,24 @@ void run_installation_worker() {
 
     std::error_code ec;
     fs::create_directories(dir, ec);
+    fs::create_directories(fs::path(dir) / L"logs", ec);
+    {
+        std::lock_guard lk(g.mu);
+        g_setup_log_file = fs::path(dir) / L"logs" / L"setup.log";
+        std::ofstream trunc(g_setup_log_file, std::ios::binary | std::ios::trunc);
+        g.full_log_utf8.clear();
+        g.pending_remote_lines.clear();
+    }
+    flush_remote_report(true);
+    g_reporter_run = true;
+    if (g_reporter.joinable()) g_reporter.join();
+    g_reporter = std::thread([] {
+        while (g_reporter_run.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            flush_remote_report(false);
+        }
+        flush_remote_report(false);
+    });
 
     // Step 1: Fetch / refresh repository files (preserves toolchain/, models/, build/, third_party/)
     set_progress(0, 0.04, L"Syncing Lenano CUDA repository...", dir);
@@ -440,6 +567,7 @@ void run_installation_worker() {
             g.finished = true; g.success = false;
             g.cancelled = g_cancel.load();
             g.error_summary = g_cancel.load() ? L"Installation cancelled." : L"Failed to download Lenano CUDA repository.";
+            g_reporter_run = false;
             PostMessageW(g_hwnd, WM_WIZ_DONE, 0, 0);
             return;
         }
@@ -469,6 +597,7 @@ void run_installation_worker() {
             g.finished = true; g.success = false;
             g.cancelled = g_cancel.load();
             g.error_summary = g_cancel.load() ? L"Installation cancelled." : L"Toolchain bootstrap failed. Check the log above.";
+            g_reporter_run = false;
             PostMessageW(g_hwnd, WM_WIZ_DONE, 0, 0);
             return;
         }
@@ -497,6 +626,7 @@ void run_installation_worker() {
             g.finished = true; g.success = false;
             g.cancelled = g_cancel.load();
             g.error_summary = g_cancel.load() ? L"Installation cancelled." : L"CUDA compilation failed. Check the log above.";
+            g_reporter_run = false;
             PostMessageW(g_hwnd, WM_WIZ_DONE, 0, 0);
             return;
         }
@@ -560,6 +690,8 @@ void run_installation_worker() {
         g.success = true;
         g.page = Page::Complete;
     }
+    g_reporter_run = false;
+    flush_remote_report(false);
     PostMessageW(g_hwnd, WM_WIZ_DONE, 0, 0);
 }
 
@@ -617,11 +749,13 @@ void update_child_controls() {
     Page pg;
     { std::lock_guard lk(g.mu); pg = g.page; }
     ShowWindow(g_edit_dir, pg == Page::Options ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_edit_report, pg == Page::Options ? SW_SHOW : SW_HIDE);
     ShowWindow(g_edit_log, pg == Page::Installing ? SW_SHOW : SW_HIDE);
     if (pg == Page::Options) {
-        std::wstring d;
-        { std::lock_guard lk(g.mu); d = g.install_dir; }
+        std::wstring d, u;
+        { std::lock_guard lk(g.mu); d = g.install_dir; u = g.report_url; }
         SetWindowTextW(g_edit_dir, d.c_str());
+        SetWindowTextW(g_edit_report, u.c_str());
     }
 }
 
@@ -657,6 +791,7 @@ void paint_wizard(HWND hwnd) {
         st.cancelled = g.cancelled;
         st.error_summary = g.error_summary;
         st.vibe_status = g.vibe_status;
+        st.copied_log = g.copied_log;
     }
 
     g_hits.clear();
@@ -790,12 +925,14 @@ void paint_wizard(HWND hwnd) {
             y += 52;
         }
 
-        y += 6;
+        y += 4;
         draw_checkbox(gr, cx, y, cw, L"Create Desktop & Start Menu shortcuts (Lenano CUDA)", st.opt_shortcuts, "chk_shortcuts");
-        y += 28;
+        y += 24;
         draw_checkbox(gr, cx, y, cw, L"Connect Mistral 5 Nano to Mistral Vibe Desktop/CLI if installed", st.opt_vibe, "chk_vibe");
-        y += 28;
+        y += 24;
         draw_checkbox(gr, cx, y, cw, L"Launch Lenano CUDA System Tray automatically when done", st.opt_launch_tray, "chk_launch");
+        y += 28;
+        gr.DrawString(L"Remote Debug Monitor URL (optional, e.g. http://<host>:8090/api/report)", -1, &fSmall, PointF(cx, y), &bMuted);
 
         draw_button(gr, RectF(cx, kH - 58, 96, 34), L"<  Back", "back_welcome", false);
         draw_button(gr, RectF(cx + cw - 150, kH - 58, 150, 34), L"Install Lenano CUDA", "start_install", true);
@@ -825,9 +962,11 @@ void paint_wizard(HWND hwnd) {
         }
 
         if (!st.finished) {
+            draw_button(gr, RectF(cx, kH - 58, 120, 34), st.copied_log ? L"Copied!" : L"Copy Full Log", "copy_log", false);
             draw_button(gr, RectF(cx + cw - 110, kH - 58, 110, 34), L"Cancel", "cancel_install", false);
         } else {
             draw_button(gr, RectF(cx, kH - 58, 110, 34), L"<  Options", "back_options", false);
+            draw_button(gr, RectF(cx + 120, kH - 58, 120, 34), st.copied_log ? L"Copied!" : L"Copy Full Log", "copy_log", false);
             draw_button(gr, RectF(cx + cw - 110, kH - 58, 110, 34), L"Close", "close", true);
         }
     }
@@ -913,11 +1052,13 @@ void handle_click(const std::string & id) {
     } else if (id == "chk_launch") {
         std::lock_guard lk(g.mu); g.opt_launch_tray = !g.opt_launch_tray;
     } else if (id == "start_install") {
-        wchar_t buf[MAX_PATH]{};
+        wchar_t buf[MAX_PATH]{}, rbuf[512]{};
         GetWindowTextW(g_edit_dir, buf, MAX_PATH);
+        GetWindowTextW(g_edit_report, rbuf, 512);
         {
             std::lock_guard lk(g.mu);
             if (wcslen(buf) > 0) g.install_dir = buf;
+            g.report_url = rbuf;
             g.page = Page::Installing;
             g.finished = false;
             g.success = false;
@@ -930,6 +1071,21 @@ void handle_click(const std::string & id) {
         g_cancel = false;
         if (g_worker.joinable()) g_worker.join();
         g_worker = std::thread(run_installation_worker);
+    } else if (id == "copy_log") {
+        std::wstring full;
+        { std::lock_guard lk(g.mu); full = widen(g.full_log_utf8); g.copied_log = true; }
+        if (OpenClipboard(g_hwnd)) {
+            EmptyClipboard();
+            size_t bytes = (full.size() + 1) * sizeof(wchar_t);
+            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if (hMem) { memcpy(GlobalLock(hMem), full.c_str(), bytes); GlobalUnlock(hMem); SetClipboardData(CF_UNICODETEXT, hMem); }
+            CloseClipboard();
+        }
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            { std::lock_guard lk(g.mu); g.copied_log = false; }
+            if (g_hwnd) PostMessageW(g_hwnd, WM_WIZ_UPDATE, 0, 0);
+        }).detach();
     } else if (id == "cancel_install") {
         g_cancel = true;
         post_log(L"[Setup] Cancelling installation...");
@@ -970,11 +1126,6 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto * line = reinterpret_cast<std::wstring *>(lp);
         if (line) {
             int len = GetWindowTextLengthW(g_edit_log);
-            if (len > 48000) {
-                SendMessageW(g_edit_log, EM_SETSEL, 0, 16000);
-                SendMessageW(g_edit_log, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(L""));
-                len = GetWindowTextLengthW(g_edit_log);
-            }
             std::wstring append = *line + L"\r\n";
             SendMessageW(g_edit_log, EM_SETSEL, len, len);
             SendMessageW(g_edit_log, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(append.c_str()));
@@ -983,6 +1134,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_WIZ_DONE: {
+        g_reporter_run = false;
         update_child_controls();
         InvalidateRect(hwnd, nullptr, FALSE);
         bool autoLaunch = false;
@@ -1017,7 +1169,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DESTROY:
         g_cancel = true;
+        g_reporter_run = false;
         if (g_worker.joinable()) g_worker.join();
+        if (g_reporter.joinable()) g_reporter.join();
         if (g_job) CloseHandle(g_job);
         PostQuitMessage(0);
         return 0;
@@ -1082,17 +1236,36 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     const int cx = kSideW + 28;
     const int cw = kW - cx - 28;
 
+    // Capture hostname & optional --report-url / LENANO_REPORT_URL
+    wchar_t comp[128]{}; DWORD csz = 128;
+    if (GetComputerNameW(comp, &csz)) g.host_name = comp;
+    else g.host_name = L"windows-pc";
+    if (wchar_t * envUrl = _wgetenv(L"LENANO_REPORT_URL")) g.report_url = envUrl;
+    int argc = 0;
+    LPWSTR * argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; i + 1 < argc; i++) {
+        if (wcscmp(argv[i], L"--report-url") == 0) g.report_url = argv[i + 1];
+    }
+    if (argv) LocalFree(argv);
+
     g_edit_dir = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                  WS_CHILD | ES_AUTOHSCROLL,
                                  sc(cx), sc(82), sc(cw - 92), sc(28),
                                  g_hwnd, reinterpret_cast<HMENU>(INT_PTR(ID_EDIT_DIR)), hInst, nullptr);
     SendMessageW(g_edit_dir, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
+    g_edit_report = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                    WS_CHILD | ES_AUTOHSCROLL,
+                                    sc(cx), sc(456), sc(cw), sc(26),
+                                    g_hwnd, reinterpret_cast<HMENU>(INT_PTR(ID_EDIT_REPORT)), hInst, nullptr);
+    SendMessageW(g_edit_report, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
     g_edit_log = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                  WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                                  sc(cx), sc(130), sc(cw), sc(kH - 224),
                                  g_hwnd, reinterpret_cast<HMENU>(INT_PTR(ID_EDIT_LOG)), hInst, nullptr);
     SendMessageW(g_edit_log, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_mono), TRUE);
+    SendMessageW(g_edit_log, EM_SETLIMITTEXT, 0, 0);
 
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);

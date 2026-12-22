@@ -56,6 +56,13 @@ function Extract-Zip([string]$ZipPath, [string]$DestDir) {
     Expand-Archive -Path $ZipPath -DestinationPath $DestDir -Force
 }
 
+function Merge-Dir([string]$Src, [string]$Dst) {
+    # robocopy /E merges directories cleanly without PowerShell 5.1's Copy-Item nested subdir bug
+    New-Item -ItemType Directory -Force -Path $Dst | Out-Null
+    & robocopy.exe $Src $Dst /E /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "Directory merge failed ($LASTEXITCODE): $Src -> $Dst" }
+}
+
 function Find-SystemVS {
     $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
     if (-not (Test-Path -LiteralPath $vswhere)) { return "" }
@@ -143,6 +150,14 @@ $msvcVcvars = Join-Path $msvcDir "VC\Auxiliary\Build\vcvars64.bat"
 $legacyVcvars = Join-Path $msvcLegacyDir "VC\Auxiliary\Build\vcvars64.bat"
 $sysVs = Find-SystemVS
 
+# Repair any nested VC\VC directory from earlier Copy-Item runs without re-downloading
+$nestedVc = Join-Path $msvcDir "VC\VC"
+if (Test-Path -LiteralPath $nestedVc) {
+    Step "Flattening nested portable MSVC directory..."
+    Merge-Dir $nestedVc (Join-Path $msvcDir "VC")
+    Remove-Item -Recurse -Force $nestedVc -ErrorAction SilentlyContinue
+}
+
 $msvcVcvarsReady = $false
 if (-not $Force) {
     if ($sysVs -or (Test-Path -LiteralPath $legacyVcvars)) {
@@ -153,7 +168,8 @@ if (-not $Force) {
                  (Test-Path "C:\Program Files (x86)\Windows Kits\10\bin")
         $hasMt = (Get-ChildItem (Join-Path $msvcDir "WindowsKits") -Recurse -Filter "mt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1) -or
                  (Test-Path "C:\Program Files (x86)\Windows Kits\10\bin")
-        if ($hasRc -and $hasMt -and ($vcvTxt -match 'WindowsSdkDir')) {
+        $hasCrt = (Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "vcruntime.h" -ErrorAction SilentlyContinue | Select-Object -First 1)
+        if ($hasRc -and $hasMt -and $hasCrt -and ($vcvTxt -match 'WindowsSdkDir')) {
             $msvcVcvarsReady = $true
         }
     }
@@ -200,8 +216,9 @@ if ($msvcVcvarsReady) {
     )
 
     $existingCl = Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "cl.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($existingCl -and -not $Force) {
-        Write-Host "  Reusing already-extracted portable MSVC compiler at $($existingCl.FullName)"
+    $existingCrt = Get-ChildItem (Join-Path $msvcDir "VC\Tools\MSVC") -Recurse -Filter "vcruntime.h" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($existingCl -and $existingCrt -and -not $Force) {
+        Write-Host "  Reusing already-extracted portable MSVC compiler + CRT at $($existingCl.FullName)"
     } else {
         if (Test-Path $msvcDir) { Remove-Item -Recurse -Force $msvcDir }
         New-Item -ItemType Directory -Force -Path $msvcDir | Out-Null
@@ -218,7 +235,7 @@ if ($msvcVcvarsReady) {
                 Extract-Zip $vsixPath $extDir
                 $contentsVc = Join-Path $extDir "Contents\VC"
                 if (Test-Path $contentsVc) {
-                    Copy-Item -Path $contentsVc -Destination $msvcDir -Recurse -Force
+                    Merge-Dir $contentsVc (Join-Path $msvcDir "VC")
                 }
                 Remove-Item -Recurse -Force $extDir, $vsixPath -ErrorAction SilentlyContinue
             }
@@ -359,9 +376,24 @@ set "LIB=%VCToolsInstallDir%lib\x64;%WindowsSdkDir%Lib\$sdkVer\ucrt\x64;%Windows
 # 5. Portable NVIDIA CUDA Toolkit 12.8.1 (Official NVIDIA manifest, zero UAC)
 # ============================================================================
 $cudaDir = Join-Path $Toolchain "cuda"
+
+# Repair any nested bin\bin, include\include, lib\lib from earlier Copy-Item runs without re-downloading!
+foreach ($sub in @("bin", "include", "lib", "nvvm")) {
+    $nested = Join-Path $cudaDir "$sub\$sub"
+    if (Test-Path -LiteralPath $nested) {
+        Step "Flattening nested portable CUDA $sub\$sub directory..."
+        Merge-Dir $nested (Join-Path $cudaDir $sub)
+        Remove-Item -Recurse -Force $nested -ErrorAction SilentlyContinue
+    }
+}
+
 $hasCuda = $false
 foreach ($c in @($env:CUDA_PATH, $cudaDir) + @(if (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA") { Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory | ForEach-Object { $_.FullName } })) {
-    if ($c -and (Test-Path (Join-Path $c "bin\nvcc.exe")) -and (Test-Path (Join-Path $c "lib\x64\cublas.lib"))) {
+    if ($c -and
+        (Test-Path (Join-Path $c "bin\nvcc.exe")) -and
+        (Test-Path (Join-Path $c "include\cuda_runtime.h")) -and
+        (Test-Path (Join-Path $c "lib\x64\cudart_static.lib")) -and
+        (Test-Path (Join-Path $c "lib\x64\cublas.lib"))) {
         $hasCuda = $true
         break
     }
@@ -374,7 +406,7 @@ if (-not $hasCuda -or $Force) {
 
     $baseUrl = "https://developer.download.nvidia.com/compute/cuda/redist/"
     $manifest = Invoke-RestMethod -Uri ($baseUrl + "redistrib_12.8.1.json")
-    $pkgs = @("cuda_nvcc", "cuda_cudart", "libcublas", "cuda_cccl", "cuda_nvrtc", "cuda_crt")
+    $pkgs = @("cuda_nvcc", "cuda_cudart", "libcublas", "cuda_cccl", "cuda_nvrtc", "cuda_nvtx", "cuda_nvml_dev")
 
     foreach ($pkg in $pkgs) {
         $entry = $manifest.$pkg."windows-x86_64"
@@ -389,7 +421,7 @@ if (-not $hasCuda -or $Force) {
         Extract-Zip $zipPath $extDir
         $inner = Get-ChildItem $extDir -Directory | Select-Object -First 1
         if ($inner) {
-            Copy-Item -Path (Join-Path $inner.FullName "*") -Destination $cudaDir -Recurse -Force
+            Merge-Dir $inner.FullName $cudaDir
         }
         Remove-Item -Recurse -Force $extDir, $zipPath -ErrorAction SilentlyContinue
     }
