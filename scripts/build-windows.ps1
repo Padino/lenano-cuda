@@ -177,29 +177,41 @@ if not errorlevel 1 (
   set "NVCC_PREPEND_FLAGS=--use-local-env"
   goto diag_ok
 )
-echo [Lenano-Diag] nvcc --use-local-env failed! Dumping diagnostics...
-echo === Command Processor AutoRun ===
-reg query "HKCU\Software\Microsoft\Command Processor" 2>&1
-reg query "HKLM\Software\Microsoft\Command Processor" 2>&1
-echo === COMSPEC ===
-echo COMSPEC=%COMSPEC%
-echo === Direct cmd /c cl /E test ===
+echo [Lenano-Diag] nvcc failed! Building 15-line cl.exe spy to capture exact nvcc->cl invocation...
+for /f "delims=" %%C in ('where cl.exe') do set "REAL_CL=%%C"
+mkdir "%DIAGDIR%\spy" 2>nul
 (
-  echo #if defined^(_MSC_VER^)
-  echo __NV_MSC_VER _MSC_VER
-  echo #endif
-  echo #if defined^(_M_AMD64^)
-  echo __NV_X86_64__
-  echo #endif
-) > "%DIAGDIR%\probe.cpp"
-cmd.exe /c cl.exe /E "%DIAGDIR%\probe.cpp" > "%DIAGDIR%\probe.out" 2> "%DIAGDIR%\probe.err"
-echo cmd /c cl /E exit=%errorlevel%
-echo === probe.out ===
-type "%DIAGDIR%\probe.out"
-echo === probe.err ===
-type "%DIAGDIR%\probe.err"
-echo === nvcc --dryrun ===
-"$nvcc" --use-local-env --dryrun -allow-unsupported-compiler -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj" 2>&1
+  echo #include ^<windows.h^>
+  echo #include ^<stdio.h^>
+  echo int main^(int argc, char **argv^) {
+  echo   char logp[512]; snprintf^(logp, sizeof^(logp^), "%%s\\spy.log", getenv^("DIAGDIR"^)^);
+  echo   FILE *f = fopen^(logp, "a"^);
+  echo   if ^(f^) {
+  echo     fprintf^(f, "CMDLINE: %%s\n", GetCommandLineA^(^)^);
+  echo     for ^(int i=1; i^<argc; i++^) fprintf^(f, "  ARG[%%d]=%%s\n", i, argv[i]^);
+  echo     fflush^(f^);
+  echo   }
+  echo   const char *real_cl = getenv^("REAL_CL"^);
+  echo   static char cmd[32768];
+  echo   int n = snprintf^(cmd, sizeof^(cmd^), "\"%%s\"", real_cl^);
+  echo   for ^(int i=1; i^<argc; i++^) n += snprintf^(cmd+n, sizeof^(cmd^)-n, " %%s", argv[i]^);
+  echo   FILE *p = _popen^(cmd, "r"^);
+  echo   char buf[4096];
+  echo   size_t r;
+  echo   while ^(p ^&^& ^(r = fread^(buf, 1, sizeof^(buf^), p^)^) ^> 0^) {
+  echo     fwrite^(buf, 1, r, stdout^);
+  echo     if ^(f^) fwrite^(buf, 1, r, f^);
+  echo   }
+  echo   int rc = p ? _pclose^(p^) : 99;
+  echo   if ^(f^) { fprintf^(f, "\nEXIT=%%d\n---\n", rc^); fclose^(f^); }
+  echo   return rc;
+  echo }
+) > "%DIAGDIR%\spy.c"
+del /f /q "%DIAGDIR%\spy.log" 2>nul
+cl.exe /nologo "%DIAGDIR%\spy.c" /Fe:"%DIAGDIR%\spy\cl.exe" /Fo:"%DIAGDIR%\spy.obj"
+"$nvcc" --use-local-env -ccbin "%DIAGDIR%\spy" -allow-unsupported-compiler -arch=sm_$cudaArch -c "%DIAGDIR%\t_cu.cu" -o "%DIAGDIR%\t_cu.obj"
+echo === SPY LOG ===
+type "%DIAGDIR%\spy.log"
 exit /b 1
 
 :diag_ok
