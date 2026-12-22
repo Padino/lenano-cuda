@@ -6,6 +6,7 @@
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <winhttp.h>
+#include <objidl.h>
 #include <gdiplus.h>
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -684,10 +685,10 @@ void paint_panel(HWND hwnd) {
     fill_round(gr, RectF(pad, y, 36, 36), 9, cBadgeBg, cBadgeBorder);
     {
         SolidBrush bCr(cCrimson);
-        gr.FillRectangle(&bCr, pad + 10, y + 8, 5, 19);
-        gr.FillRectangle(&bCr, pad + 10, y + 22, 16, 5);
+        gr.FillRectangle(&bCr, pad + 10, y + 8, 5.0f, 19.0f);
+        gr.FillRectangle(&bCr, pad + 10, y + 22, 16.0f, 5.0f);
         SolidBrush bRb(cRuby);
-        gr.FillEllipse(&bRb, pad + 20, y + 8, 7, 7);
+        gr.FillEllipse(&bRb, pad + 20, y + 8, 7.0f, 7.0f);
     }
     gr.DrawString(L"Lenano", -1, &fTitle, PointF(pad + 44, y - 1), &bText);
     fill_round(gr, RectF(pad + 124, y + 4, 86, 17), 8.5f, cBadgeBg);
@@ -705,7 +706,7 @@ void paint_panel(HWND hwnd) {
 
     {
         SolidBrush bSt(statusCol);
-        gr.FillEllipse(&bSt, pad + 46, y + 26, 6, 6);
+        gr.FillEllipse(&bSt, pad + 46, y + 26, 6.0f, 6.0f);
         gr.DrawString(stTitle.c_str(), -1, &fSmallBold, PointF(pad + 56, y + 22), &bSt);
     }
 

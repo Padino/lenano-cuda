@@ -1,6 +1,7 @@
 param(
     [ValidateSet("iq3_xxs", "apex_mini", "heretic_iq3")]
-    [string]$Variant = "iq3_xxs"
+    [string]$Variant = "iq3_xxs",
+    [string]$LimitRate = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +26,9 @@ $Map = @{
 
 $Target = Join-Path $ModelsDir $Map[$Variant].File
 Write-Host "[Lenano-CUDA] Downloading $($Map[$Variant].File) -> $Target"
-& curl.exe -L -C - --retry 5 --retry-delay 5 -o $Target $Map[$Variant].Url
+$curlArgs = @("-L", "-C", "-", "--retry", "20", "--retry-delay", "5")
+if ($LimitRate) { $curlArgs += @("--limit-rate", $LimitRate) }
+$curlArgs += @("-o", $Target, $Map[$Variant].Url)
+& curl.exe @curlArgs
 if ($LASTEXITCODE -ne 0) { throw "Download failed with exit code $LASTEXITCODE" }
 Write-Host "[Lenano-CUDA] Done: $Target"

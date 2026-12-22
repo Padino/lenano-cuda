@@ -13,8 +13,11 @@ endif()
 
 # Allow Visual Studio 2026 / newer MSVC compilers with CUDA nvcc
 if(MSVC)
-  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -allow-unsupported-compiler" CACHE STRING "" FORCE)
-  add_compile_options(/utf-8 /bigobj)
+  string(APPEND CMAKE_CUDA_FLAGS " -allow-unsupported-compiler")
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8;/bigobj>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/bigobj>"
+  )
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 

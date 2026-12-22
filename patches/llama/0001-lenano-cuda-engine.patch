@@ -39,7 +39,7 @@ index 019f414..af1885e 100644
  
                  j0 = j1;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 1fca744..9c57dc2 100644
+index 1fca744..c3a912b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1,3 +1,4 @@
@@ -47,7 +47,31 @@ index 1fca744..9c57dc2 100644
  #include "ggml-cuda.h"
  #include "ggml-impl.h"
  #include "ggml-backend-impl.h"
-@@ -2915,6 +2916,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+@@ -96,4 +97,23 @@
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ #include "ggml-backend-dl.h"
++#if __has_include(<nvml.h>)
+ #include <nvml.h>
++#else
++// Portable CUDA distributions may omit the NVML SDK header. These declarations
++// cover the driver symbols resolved at runtime by this file.
++using nvmlDevice_t = struct nvmlDevice_st *;
++enum nvmlReturn_t : int { NVML_SUCCESS = 0 };
++enum nvmlBrandType_t : int {
++    NVML_BRAND_UNKNOWN = 0,
++    NVML_BRAND_QUADRO = 1,
++    NVML_BRAND_QUADRO_RTX = 12,
++    NVML_BRAND_NVIDIA_RTX = 13,
++};
++extern "C" {
++    nvmlReturn_t nvmlInit_v2();
++    nvmlReturn_t nvmlShutdown();
++    nvmlReturn_t nvmlDeviceGetHandleByPciBusId_v2(const char * pci_bus_id, nvmlDevice_t * device);
++    nvmlReturn_t nvmlDeviceGetBrand(nvmlDevice_t device, nvmlBrandType_t * brand);
++}
++#endif
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+@@ -2915,6 +2935,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
  #endif // USE_CUDA_GRAPH
  
  static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
@@ -383,3 +407,18 @@ index 8d56dd2..322ca1b 100644
      srv->new_task_queue = [this] {
          return new server_http_task_queue(*pimpl->pool);
      };
+diff --git a/src/llama-chat.cpp b/src/llama-chat.cpp
+index 6d822ec..e3233bd 100644
+--- a/src/llama-chat.cpp
++++ b/src/llama-chat.cpp
+@@ -9,2 +9,2 @@
+-#if __cplusplus >= 202000L
++#if defined(__cpp_char8_t)
+     #define LU8(x) (const char*)(u8##x)
+diff --git a/src/models/moshi.cpp b/src/models/moshi.cpp
+index 9a729b7..002821f 100644
+--- a/src/models/moshi.cpp
++++ b/src/models/moshi.cpp
+@@ -1 +1,2 @@
++#include "llama-kv-cache.h"
+ #include "models.h"

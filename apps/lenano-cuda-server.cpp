@@ -1,4 +1,5 @@
 #include "lenano/runtime.hpp"
+#include "ggml-cuda.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -183,6 +184,15 @@ int main(int argc, char ** argv) try {
                       << "  [--gpu-governor auto|strict|off] [--kv-fp8|--kv-q8] [-t THREADS] [-ub N]\n"
                       << "  [--mtp-depth 0..3] [--mmproj FILE|--vision|--no-vision]\n"
                       << "  [--host HOST] [--port PORT] [--api-key KEY] [--monitor-key KEY] [--cors-origins ORIGINS]\n";
+            const int cuda_devices = ggml_backend_cuda_get_device_count();
+            const GpuCaps caps = probe_hardware();
+            std::cout << "CUDA devices: " << cuda_devices << "\n"
+                      << "NVML: " << (caps.nvml_available ? "available" : "unavailable");
+            if (caps.nvml_available) {
+                std::cout << " (" << caps.name << ", SM " << caps.cuda_sm_major << '.'
+                          << caps.cuda_sm_minor << ", " << (caps.vram_total_bytes >> 20) << " MiB VRAM)";
+            }
+            std::cout << '\n';
             return 0;
         }
         else if (arg == "--model" || arg == "-m") model = value();
